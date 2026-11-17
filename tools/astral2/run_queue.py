@@ -1,8 +1,8 @@
 """Run a shared list of (method, weight, condition, replicate) jobs on several machines, resumably.
 
-usage: python3 -I tools/astral2/run_queue.py --queue FILE --claims DIR -i DATA -o OUT [-j N] [--cores N]
+usage: python3 -I tools/astral2/run_queue.py --queue FILE --claims DIR -i DATA -o OUT [-j N] [--cores N | --pin]
                                               --bin wastral=PATH --bin astral=PATH --bin tree-qmc=PATH
-                                              --bin wqfm-tree=PATH
+                                              --bin wqfm-tree=PATH [--bin wqfm-java=PATH]
 
   --queue FILE          One job per line, in order of priority (longest first packs best):
                           METHOD WEIGHT CONDITION REPLICATE [GENES] [genes=K] [threads=T]   ('#': comment)
@@ -23,6 +23,13 @@ usage: python3 -I tools/astral2/run_queue.py --queue FILE --claims DIR -i DATA -
                         processes of the queue's programs (their -t argument; 1 without one), so the runs of
                         other runners of this script count too. Whenever cores are free, the first unclaimed job
                         of the queue that fits starts; a job needing more cores waits until they are free.
+  --pin                 Instead of --cores: give every run whole groups of cores that share an L3 cache (with
+                        their SMT siblings), pinned with taskset, so that no two runs share a cache and their
+                        times do not depend on what else runs. A run of T threads takes min(T, cores) / (cores
+                        per group) groups, rounded up (EPYC 7302P: 8 groups of 2 cores, so one group for 1 or 2
+                        threads, all 8 for 16 or 32). Groups that processes of the queue's programs outside this
+                        runner may use (by their CPU affinity) are taken. -j defaults to the number of groups.
+                        Linux only.
   --min-threads T       Take only jobs with at least T threads (e.g. a machine kept for multi-threaded runs)
   --bin METHOD=PATH     Executable of a method (repeat for each method in the queue)
   --support-scale MIN MAX, --support-missing S, --timeout SECS, --heartbeat SECS: as in run_methods.py
@@ -60,14 +67,14 @@ def label(job):
     return f'{job.method}-{job.weight}' + (f'-t{job.threads}' if job.threads > 1 else '')
 
 
-def busy_cores(names, cores):
-    """Cores taken by processes of the given programs on this machine that are not children of this
-    process: each takes its -t argument (1 without one), at most `cores`."""
-    me, n = os.getpid(), 0
+def queue_processes(names):
+    """(pid, threads) of the processes of the given programs on this machine that are not children of this
+    process; threads: their -t argument, 1 without one."""
+    me = os.getpid()
     try:
         pids = [p for p in os.listdir('/proc') if p.isdigit()]
     except OSError:
-        return 0
+        return
     for p in pids:
         try:
             stat = open(f'/proc/{p}/stat').read()
@@ -85,8 +92,45 @@ def busy_cores(names, cores):
                     t = int(args[i + 1])
         except (OSError, ValueError):
             pass
-        n += min(max(t, 1), cores)
-    return n
+        yield int(p), max(t, 1)
+
+
+def busy_cores(names, cores):
+    """Cores taken by the processes of queue_processes: each takes its threads, at most `cores`."""
+    return sum(min(t, cores) for _, t in queue_processes(names))
+
+
+def cache_groups():
+    """This machine's CPUs grouped by shared L3 cache: (CPU ids, SMT siblings included; number of cores) per
+    group, in CPU order. [] where /sys does not tell."""
+    base = '/sys/devices/system/cpu'
+
+    def cpu_list(path):
+        ids = set()
+        for part in open(path).read().strip().split(','):
+            lo, _, hi = part.partition('-')
+            ids.update(range(int(lo), int(hi or lo) + 1))
+        return frozenset(ids)
+    try:
+        cpus = [int(c[3:]) for c in os.listdir(base) if c.startswith('cpu') and c[3:].isdigit()]
+        l3 = {cpu_list(f'{base}/cpu{c}/cache/index3/shared_cpu_list') for c in cpus}
+        core = {c: cpu_list(f'{base}/cpu{c}/topology/thread_siblings_list') for c in cpus}
+    except (OSError, ValueError):
+        return []
+    return [(g, len({core[c] for c in g})) for g in sorted(l3, key=min)]
+
+
+def busy_groups(names, groups):
+    """Indices of the cache groups that the processes of queue_processes may run on (by their CPU affinity;
+    an unpinned process takes them all)."""
+    busy = set()
+    for pid, _ in queue_processes(names):
+        try:
+            cpus = os.sched_getaffinity(pid)
+        except OSError:
+            continue
+        busy.update(i for i, (g, _) in enumerate(groups) if g & cpus)
+    return busy
 
 
 def main():
@@ -97,6 +141,7 @@ def main():
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('-j', '--jobs', type=int)
     ap.add_argument('--cores', type=int)
+    ap.add_argument('--pin', action='store_true')
     ap.add_argument('--min-threads', type=int, default=1)
     ap.add_argument('--bin', action='append', default=[], metavar='METHOD=PATH')
     ap.add_argument('--support-scale', nargs=2, type=float, default=[0.0, 1.0], metavar=('MIN', 'MAX'))
@@ -106,6 +151,15 @@ def main():
     a = ap.parse_args()
     max_jobs = a.jobs or a.cores or 1
     cores = a.cores or max_jobs
+    groups = []                               # with --pin: the cache groups; a run takes whole ones
+    if a.pin:
+        if a.cores:
+            sys.exit('--pin and --cores exclude each other')
+        groups = cache_groups()
+        if not groups:
+            sys.exit('--pin: no L3 cache groups in /sys/devices/system/cpu')
+        max_jobs = a.jobs or len(groups)
+        cores = sum(n for _, n in groups)
 
     smin, smax = a.support_scale
     missing = smax if a.support_missing is None else a.support_missing
@@ -116,6 +170,8 @@ def main():
             sys.exit(f'bad --bin {b}: expected METHOD=EXECUTABLE with METHOD in {run_methods.METHODS}')
         binaries[m] = os.path.abspath(p)
     names = {os.path.basename(p)[:15] for p in binaries.values()}
+    if 'wqfm-java' in binaries:
+        names.add('java')                     # the wrapper script execs java
     data, out, claims = os.path.abspath(a.input), os.path.abspath(a.output), os.path.abspath(a.claims)
     gene_root = os.path.join(data, run_all.GENE_TREES_DIR)
     true_root = os.path.join(data, run_all.TRUE_TREES_DIR)
@@ -165,8 +221,8 @@ def main():
                 raise ValueError(f'{where}: no --bin for {f[0]}')
             if threads < 1 or (threads > 1 and f[0] not in run_methods.THREADED):
                 raise ValueError(f'{where}: {f[0]} cannot run with {threads} threads')
-            if f[0] == 'astral' and f[1] != 'none':
-                raise ValueError(f'{where}: astral is unweighted (weight none)')
+            if f[0] in ('astral', 'wqfm-java') and f[1] != 'none':
+                raise ValueError(f'{where}: {f[0]} is unweighted (weight none)')
             src = os.path.join(gene_root, f[2], f[3], 'estimatedgenetre')
             if not os.path.isfile(src):
                 raise ValueError(f'{where}: no gene trees at {src}')
@@ -238,7 +294,11 @@ def main():
                 os.rmdir(claim)
 
     known = set()                             # claims (by any machine) seen: never tried again
-    slots = lambda job: min(job.threads, cores)
+    if groups:
+        per_group = min(n for _, n in groups)
+        slots = lambda job: -(-min(job.threads, cores) // per_group)
+    else:
+        slots = lambda job: min(job.threads, cores)
 
     def next_job(free):
         """Claim the first unclaimed job of the queue that needs at most `free` cores. Returns (job, position),
@@ -279,7 +339,10 @@ def main():
     runner = run_methods.Runner(a.timeout)
     lock = threading.Lock()
 
-    def run(job):
+    def cpu_text(gs):
+        return ','.join(str(c) for c in sorted(set().union(*(groups[i][0] for i in gs))))
+
+    def run(job, gs):
         claim, d, g = paths(job)
         os.makedirs(d, exist_ok=True)
         gt = job.src
@@ -289,15 +352,25 @@ def main():
         if not finished_run(d):
             cmd = run_methods.command(job.method, job.weight, binaries[job.method], gt,
                                       os.path.join(d, 'species.tre.part'), smin, smax, missing, [], job.threads)
+            if gs:
+                cmd = ['taskset', '-c', cpu_text(gs)] + cmd
             runner.run(cmd, d, job.threads)
         r = run_all.row_for(job.cond, job.rep, g, d, true_tree(job.cond, job.rep))
         return dict(r, method=job.method, weight=job.weight)
 
+    free_groups = []
+
     def free_cores():
-        mine = sum(slots(job) for job, t0 in running.values())
-        n = cores - mine
-        if a.cores:
-            n -= busy_cores(names, cores)
+        """Free cores (with --pin: free cache groups, listed in free_groups) for another run of this runner."""
+        nonlocal free_groups
+        if groups:
+            taken = {i for job, t0, gs in running.values() for i in gs} | busy_groups(names, groups)
+            free_groups = [i for i in range(len(groups)) if i not in taken]
+            n = len(free_groups)
+        else:
+            n = cores - sum(slots(job) for job, t0, gs in running.values())
+            if a.cores:
+                n -= busy_cores(names, cores)
         return n if len(running) < max_jobs else 0
 
     def stop_on_signal(signum, frame):
@@ -305,7 +378,8 @@ def main():
     signal.signal(signal.SIGTERM, stop_on_signal)
 
     print(f'{host}: {len(jobs)} jobs in the queue; up to {max_jobs} at a time on {cores} cores'
-          + (' shared with other runners' if a.cores else ''), flush=True)
+          + (f' in {len(groups)} cache groups, each run pinned to whole groups' if groups else
+             ' shared with other runners' if a.cores else ''), flush=True)
     t_start = time.time()
     done_here = failed_here = 0
     running = {}
@@ -324,9 +398,10 @@ def main():
                     exhausted = not pending
                     break
                 job, pos = got
-                running[pool.submit(run, job)] = (job, time.time())
+                gs = free_groups[:slots(job)] if groups else []
+                running[pool.submit(run, job, gs)] = (job, time.time(), gs)
                 print(f'{time.strftime("%H:%M:%S")} start {label(job)} {job.cond}/{job.rep} '
-                      f'(queue position {pos}/{len(jobs)})', flush=True)
+                      f'(queue position {pos}/{len(jobs)})' + (f' on CPUs {cpu_text(gs)}' if gs else ''), flush=True)
             if not running and exhausted:
                 break
             if not running:                   # waiting for cores taken by other runners
@@ -335,7 +410,7 @@ def main():
             done, _ = concurrent.futures.wait(list(running), timeout=30,
                                               return_when=concurrent.futures.FIRST_COMPLETED)
             for fut in done:
-                job, t0 = running.pop(fut)
+                job, t0, gs = running.pop(fut)
                 claim, d, g = paths(job)
                 lab = label(job)
                 try:
@@ -358,7 +433,7 @@ def main():
                       f'{(time.time() - t_start) / 3600:.2f} h elapsed', flush=True)
             if a.heartbeat > 0 and time.time() >= next_beat:
                 next_beat = time.time() + a.heartbeat
-                for job, t0 in sorted(running.values(), key=lambda x: x[1]):
+                for job, t0, gs in sorted(running.values(), key=lambda x: x[1]):
                     claim, d, g = paths(job)
                     print(f'    ... {time.time() - t0:7.0f} s  {label(job)} {job.cond}/{job.rep}  '
                           f'{run_all.last_line(os.path.join(d, "run.log"))[:100]}', flush=True)

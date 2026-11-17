@@ -1,0 +1,12 @@
+#!/bin/bash
+# The original wQFM-TREE (Java) as a method of run_methods.py and run_queue.py: --bin wqfm-java=<this script>.
+# Arguments, as in the published pipeline: <cleaned gene trees> <consensus tree> <output> <non-quartet type, A>
+# (java_inputs.py writes the first two next to each replicate's gene trees).
+#   CLASSES    the compiled program (tools/build_java.sh); default: classes/ next to this script, else
+#              build/java-ref/classes of this repository
+#   JAVA_OPTS  default -Xmx16g: the JVM's default heap limit (a quarter of the memory) on the 64-GB machine of
+#              the published timings, so that memory and garbage collection behave as there
+here="$(cd "$(dirname "$0")" && pwd)"
+cls=${CLASSES:-$here/classes}
+[ -d "$cls" ] || cls="$here/../../build/java-ref/classes"
+exec java ${JAVA_OPTS:--Xmx16g} -cp "$cls" src.Main "$@"
