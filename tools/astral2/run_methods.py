@@ -16,13 +16,15 @@ usage: python3 -I tools/astral2/run_methods.py -i INPUT -o OUTPUT --method METHO
                         astral     ASTRAL-IV, unweighted (ASTER's bin/astral4; --weight none)
                         tree-qmc   TREE-QMC (build/tree-qmc)
                         wqfm-tree  wQFM-TREE (C++, build/wqfm-tree), for comparisons under the same conditions
+                        wqfm       wQFM (2020) on the embedded quartets (C++, build/wqfm-tree --quartets), unweighted
                         wqfm-java  the original wQFM-TREE (Java; tools/astral2/wqfm-java), unweighted, one
                                    thread; first run tools/astral2/java_inputs.py DATA for its inputs
   --binary PATH         The method's executable
   --weight MODE         hybrid (default), support, length, or none
   -j, --jobs N          Runs at a time (default: 1). Every run uses a single thread.
   --genes LIST          Gene counts; each run uses the first k gene trees (default: all)
-  --conditions LIST     Conditions to run (comma-separated; default: the nine of run_all.py)
+  --conditions LIST     Conditions to run (comma-separated; default: the nine of run_all.py; others are
+                        accepted if their folder exists, e.g. model.10.2000000.0.000001)
   --replicates LIST     Replicates, e.g. 1-10,15 (default: all numeric folders)
   --gene-file NAME      Gene-tree filename (default: estimatedgenetre)
   --true-trees DIR      True species trees folder, if not DIR/true_species_trees
@@ -56,6 +58,7 @@ Commands (GENES: the gene trees; OUT: the output tree; support options only with
              (--mode 1 hybrid, 2 support, 3 length, 4 none; ASTER's default search, -r 4 -s 4)
   tree-qmc   BINARY -i GENES -o OUT -w h|s|l|n [-n MIN -x MAX -d MISSING]
   wqfm-tree  BINARY -i GENES -o OUT -t 1 [--weight hybrid|support|length --support-scale MIN MAX]
+  wqfm       BINARY --quartets -i GENES -o OUT -t 1
   wqfm-java  BINARY GENES-DIR/gt-cleaned GENES-DIR/cons-greedy.tre OUT A
              (the published pipeline: topology-only gene trees, greedy consensus, non-quartet type A)
 
@@ -97,8 +100,8 @@ sys.path.insert(0, HERE)
 import run_all  # noqa: E402
 from run_all import CONDITIONS, read_trees, write_atomic, compare, replicates, parse_list  # noqa: E402
 
-METHODS = ('wastral', 'astral', 'tree-qmc', 'wqfm-tree', 'wqfm-java')
-THREADED = ('wastral', 'astral', 'wqfm-tree')        # methods with a thread count (-t); TREE-QMC has none
+METHODS = ('wastral', 'astral', 'tree-qmc', 'wqfm-tree', 'wqfm', 'wqfm-java')
+THREADED = ('wastral', 'astral', 'wqfm-tree', 'wqfm')        # methods with a thread count (-t); TREE-QMC has none
 WEIGHTS = ('hybrid', 'support', 'length', 'none')
 FIELDS = ['method', 'weight'] + run_all.FIELDS
 
@@ -115,6 +118,10 @@ def command(method, weight, binary, genes, out, smin, smax, missing, extra, thre
         if weight != 'none':
             raise ValueError('astral is unweighted: use weight none')
         return [binary, '-t', str(threads)] + extra + ['-o', out, genes]
+    if method == 'wqfm':
+        if weight != 'none':
+            raise ValueError('wqfm (wqfm-tree --quartets) is unweighted: use weight none')
+        return [binary, '--quartets', '-i', genes, '-o', out, '-t', str(threads)] + extra
     if method == 'wqfm-java':
         if weight != 'none':
             raise ValueError('wqfm-java is unweighted: use weight none')
@@ -291,7 +298,7 @@ def main():
     # every (condition, replicate, genes) to run, in order
     conds = a.conditions.split(',') if a.conditions else CONDITIONS
     for cond in conds:
-        if cond not in CONDITIONS:
+        if cond not in CONDITIONS and not os.path.isdir(os.path.join(inp, cond)):
             sys.exit(f'unknown condition {cond}; expected one of:\n  ' + '\n  '.join(CONDITIONS))
     want_reps = {f'{r:02d}' for r in parse_list(a.replicates)} if a.replicates else None
     jobs = []

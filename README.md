@@ -36,7 +36,7 @@ for the oracle experiment (initial bipartitions from the true species tree).
 
 | Path | Contents |
 |---|---|
-| `src/` | the C++ implementation (`wqfm-tree`): parser, forest, scorer, consensus split, search, thread pool, greedy consensus, trace/replay; `qscore` (exact quartet score of a species tree) |
+| `src/` | the C++ implementation (`wqfm-tree`): parser, forest, scorer, consensus split, search, thread pool, greedy consensus, trace/replay; `qfm.cpp`: wQFM (2020) on explicit weighted quartets (`--quartets`); `qscore` (exact quartet score of a species tree) |
 | `tests/brute_check.cpp` | C++ scorer, polytomy resolution and quartet score vs explicit quartet enumeration |
 | `tests/bench_scorer.cpp` | kernel micro-benchmark (ns per node, checksum of all results) |
 | `tools/astral2/` | ASTRAL-II runs scored against true and published trees; Java/C++ validation batches; `run_methods.py`: weighted ASTRAL, TREE-QMC or wQFM-TREE sweeps (parallel single-thread jobs, resumable) |
@@ -46,7 +46,7 @@ for the oracle experiment (initial bipartitions from the true species tree).
 | `tools/java/` | `TopLevelBench`, `BruteCheck`, `CompressCheck`, `Phase0Stats` + `instrument.py`, `Trace` + `trace_instrument.py` |
 | `tools/build_java.sh` | builds the Java reference and instrumented copies from the parent wQFM-TREE `src/` |
 | `tools/check.sh` | all correctness checks (`make check`) |
-| `tools/compare/` | `validate.sh` (full search: Java trace vs C++ run and replay), `trace_compare.py`, `rf.py`, `compare.sh` (prototype) |
+| `tools/compare/` | `validate.sh` (full search: Java trace vs C++ run and replay), `qfm_compare.sh` (`--quartets` vs the wQFM v1.4 jar), `trace_compare.py`, `rf.py`, `compare.sh` (prototype) |
 | `tools/phase0/` | Phase 0 measurement on any gene-tree file, and the log analyzer |
 | `tools/greedy_consensus.py` | PAUP-free greedy consensus (complete gene trees) and Newick cleaning |
 | `tools/sim/` | multispecies-coalescent simulator used for the synthetic measurements |
@@ -69,6 +69,13 @@ build/wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [-t <threads>]
                 [--write-consensus <file>] [--relative-eps] [--fm-keep-flips] [--fm-patience K]
                 [--resolve-polytomies] [--taxa-order <file>] [--trace <file>] [--no-compress]
                 [--subproblem-log <file>] [--weight support|length|hybrid]
+
+# wQFM (2020) instead: weighted quartets ("((a,b),(c,d)); w" lines), or gene trees (embedded quartets)
+build/wqfm-tree --quartets -i <weighted quartets | gene trees> -o <output> [-t <threads>]
+                [--write-quartets <file>] [--quartet-beta B] [--qfm-jdk N] [--resolve-polytomies]
+
+# --quartets against the wQFM v1.4 jar on the same quartets (needs the jar's lib/ next to it)
+tools/compare/qfm_compare.sh <wQFM-v1.4.jar> <weighted quartets | gene trees> <out dir>
 
 # quartet score of species trees (exact; ASTRAL's normalised score is the third column)
 build/qscore -g <gene trees> [-t <threads>] <species tree file>...
@@ -113,6 +120,36 @@ tools/phase0/run_phase0.sh <gene trees> <out dir> [consensus tree]
   DendroPy's. As in that script, the built-in consensus is still built from the unresolved trees.
   Polytomies are scored exactly without this option, so it is not needed for speed.
 
+- **Quartet mode (`--quartets`).** Runs wQFM itself (Mahbub et al. 2021, v1.4 of
+  [wQFM-2020](https://github.com/Mahim1997/wQFM-2020)), the quartet-amalgamation algorithm wQFM-TREE derives
+  from, instead of wQFM-TREE. `-i` is either weighted quartets in wQFM's format or gene trees, from which the
+  embedded quartets are counted (weight: the number of gene trees showing the quartet, as wQFM's
+  `-im gene-trees`). Quartets a gene-tree polytomy leaves unresolved are left out; wQFM itself stops at
+  such "stars". `--write-quartets` writes the counted quartets in wQFM's format, so the jar can run on the
+  same input.
+  - *Normalization.* When a subproblem is divided, every quartet with three taxa on one side gets its odd
+    taxon replaced by the new dummy taxon, and quartets that thereby become the same quartet are merged into
+    one with the **mean** of their weights. The running update is (count · w + w') / (count + 1), where count
+    is the number of quartets merged so far (`Config.NORMALIZE_DUMMY_QUARTETS`; not described in the paper).
+    This differs from wQFM-TREE's normalization by the number of taxa a dummy stands for.
+  - *Ties.* The search follows wQFM's control flow and Java's tie-breaking, including Java `HashMap` iteration
+    order where wQFM relies on it: the order of a subproblem's taxa, the order of the new dummy quartets, and
+    the leftover taxa of the greedy initial split. Copied maps are sized differently before JDK 19
+    (JDK-8281631); `--qfm-jdk 17` (or any N < 19) emulates the older sizing.
+  - *Limits.* The mode does not follow the order inside a `HashMap` bin that turns into a tree (9+ keys in one
+    bucket of a table of 64+); `wqfm-tree` prints a note when that happens (2 of 218 test runs, both still
+    identical). When such a bin holds equal hash codes, Java breaks the ties by `System.identityHashCode`, so
+    the jar's own order is not fixed. The mode lists every quartet: the counting keeps 3 · C(n, 4) counters
+    (47 MB at 100 taxa) and refuses more than about 210 taxa. wQFM's `-beta dynamic`, branch annotations
+    (`-t`) and quartet scores (`-q`) are not implemented; `build/qscore` gives quartet scores.
+  - *Validation* (`tools/compare/qfm_compare.sh`, topology of the jar's tree vs ours on the same quartets):
+    identical on every weighted-quartet file bundled with wQFM-2020, including the 48-taxon avian data
+    (584K quartets). Also identical on 100 replicates of the ASTRAL-II 10-taxon condition (true and
+    estimated gene trees), on 100 subsets of 5 or 20 genes (many tied weights), with `--quartet-beta`
+    0.5, 0.8 and 1.5 on three inputs, and on 100-taxon replicates (2 with 10 genes, 3 with 1000). At 100
+    taxa and 1000 genes (11.8–12.2M quartets) the jar takes 1,182–1,509 s; `wqfm-tree --quartets` takes 45 s
+    on one thread (13 s of it counting quartets) or 23 s on four. The tree does not depend on the thread
+    count.
 - **exFAT drives.** macOS writes `._*` AppleDouble files next to every file it writes on exFAT.
   The scripts filter them out, and `.gitignore` ignores them. If git reports "non-monotonic index",
   delete `.git/objects/pack/._*`.

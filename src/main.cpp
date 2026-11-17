@@ -36,6 +36,17 @@
 //                 satisfied - violated; K = 2a/(1+a): satisfied - a violated), and weight the real taxa
 //                 under a dummy taxon of m members by m^(G-1) per level (G = 0: total weight 1);
 //                 --init-kappa K scores the initial-bipartition candidates with K instead
+//   --quartets    run wQFM (2020: quartet amalgamation, the algorithm wQFM-TREE derives from) instead of
+//                 wQFM-TREE. -i is then either weighted quartets in wQFM's format ("((a,b),(c,d)); w" per
+//                 line) or gene trees, from which the embedded quartets are counted (weight: the number of
+//                 gene trees showing the quartet, as wQFM's -im gene-trees; quartets a gene-tree polytomy leaves
+//                 unresolved are left out). Replicates wQFM v1.4, including the mean weight of quartets that
+//                 become the same quartet with a dummy taxon and Java's tie-breaking.
+//   --write-quartets FILE  with --quartets and gene trees: write the embedded quartets in wQFM's format (running
+//                 wQFM on FILE gives the same tree)
+//   --quartet-beta B  with --quartets: partition score ws - B * wv (wQFM's -beta; default 1)
+//   --qfm-jdk N   with --quartets: break ties in the HashMap order of JDK N (default 21; before 19, copied maps
+//                 are sized differently)
 //   --weight support|length|hybrid  weighted quartets (as weighted ASTRAL): by 1 - prod(1 - s) over the
 //                 supports s on the path between a quartet's anchors, by exp(-total pendant length), or
 //                 both; --support-scale MIN MAX rescales supports from [MIN, MAX] (default: 0..1, or
@@ -59,6 +70,7 @@
 #include "forest.hpp"
 #include "greedy.hpp"
 #include "newick.hpp"
+#include "qfm.hpp"
 #include "trace.hpp"
 #include "wqfm.hpp"
 
@@ -118,7 +130,9 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
                          "                 [-t threads (default 1)] [--relative-eps] [--fm-patience K] [--fm-keep-flips] [--resolve-polytomies] [--taxa-order <file>] [--trace <file>]\n"
                          "                 [--replay <java trace>] [--no-compress] [--quiet] [--progress <seconds, default 10>]\n"
                          "                 [--subproblem-log <file>] [--weight support|length|hybrid] [--support-scale MIN MAX]\n"
-                         "                 [--length-scale C] [--support-power P]\n");
+                         "                 [--length-scale C] [--support-power P]\n"
+                         "       wqfm-tree --quartets -i <weighted quartets or gene trees> -o <output> [-t threads]\n"
+                         "                 [--write-quartets <file>] [--quartet-beta B] [--qfm-jdk N] [--resolve-polytomies] [--quiet]\n");
     std::exit(2);
 }
 
@@ -130,6 +144,9 @@ int main(int argc, char** argv) {
     bool quiet = false, resolve = false;
     double support_max = -1;                     // --support-scale MAX; < 0: from the data
     double length_scale = 1, support_power = 1;  // --length-scale, --support-power
+    bool quartet_mode = false;                   // --quartets
+    std::string quartets_out_path;
+    QfmOptions qfm;
     opt.progress_secs = 10;
     for (int a = 1; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -170,6 +187,10 @@ int main(int argc, char** argv) {
         else if (arg == "--support-scale") { opt.support_min = std::atof(value().c_str()); support_max = std::atof(value().c_str()); }
         else if (arg == "--length-scale") length_scale = std::atof(value().c_str());
         else if (arg == "--support-power") support_power = std::atof(value().c_str());
+        else if (arg == "--quartets") quartet_mode = true;
+        else if (arg == "--write-quartets") quartets_out_path = value();
+        else if (arg == "--quartet-beta") qfm.beta = std::atof(value().c_str());
+        else if (arg == "--qfm-jdk") qfm.jdk = std::atoi(value().c_str());
         else if (arg == "-t") opt.threads = std::max(1, std::atoi(value().c_str()));
         else usage();
     }
@@ -182,6 +203,49 @@ int main(int argc, char** argv) {
             if (quiet) return;
             std::fprintf(stderr, "[%7.1f s] %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), msg.c_str());
         };
+        if (quartet_mode) {
+            if (!cons_path.empty() || !cons_out_path.empty() || !trace_path.empty() || !replay_path.empty() || !order_path.empty() ||
+                !sublog_path.empty() || opt.weighting)
+                throw std::runtime_error("--quartets: -c, --write-consensus, --trace, --replay, --taxa-order, --subproblem-log and "
+                                         "--weight apply to wQFM-TREE only");
+            QuartetSet qs;
+            if (looks_like_quartets(in_path)) {
+                if (!quartets_out_path.empty()) throw std::runtime_error("--write-quartets needs gene trees as input");
+                log("reading weighted quartets from " + in_path);
+                qs = read_quartets(in_path);
+            } else {
+                log("reading gene trees from " + in_path);
+                std::vector<ParsedTree> gene_trees = read_trees(in_path);
+                Taxa taxa;
+                for (const auto& t : gene_trees) for (size_t v = 0; v < t.label.size(); ++v) if (t.children[v].empty()) taxa.add(t.label[v]);
+                Forest forest = make_forest(gene_trees, taxa);
+                std::vector<ParsedTree>().swap(gene_trees);
+                if (resolve) forest = resolve_polytomies(forest);
+                log(std::to_string(forest.k) + " gene trees, " + std::to_string(taxa.size()) + " taxa; counting the embedded quartets");
+                const EmbeddedQuartets e = embedded_quartets(forest, taxa, opt.threads);
+                if (e.unresolved) log(std::to_string(e.unresolved) + " gene-tree quartets are unresolved (polytomies) and left out");
+                if (!quartets_out_path.empty()) {
+                    write_quartets(quartets_out_path, e, taxa);
+                    log("weighted quartets written to " + quartets_out_path);
+                }
+                qs = quartet_set(e, taxa);
+            }
+            log(std::to_string(qs.q.size()) + " weighted quartets on " + std::to_string(qs.names.size()) + " taxa; running wQFM with " +
+                std::to_string(opt.threads) + " thread(s)");
+            qfm.threads = opt.threads;
+            QfmStats st;
+            const std::string tree = qfm_tree(qs, qfm, &st);
+            std::ofstream(out_path) << tree << "\n";
+            log("species tree written to " + out_path);
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "wQFM: taxa %zu, quartets %zu; subproblems %ld, FM iterations %ld, passes %ld, moves %ld; "
+                                 "dummy quartets %ld; %d threads; %.2f s\n",
+                         qs.names.size(), qs.q.size(), st.subproblems, st.iterations, st.passes, st.moves, st.dummy_quartets,
+                         opt.threads, secs);
+            if (st.order_approx)
+                std::fprintf(stderr, "note: a Java HashMap bin would have become a tree; ties may be broken differently from wQFM\n");
+            return 0;
+        }
         log("reading gene trees from " + in_path);
         std::vector<ParsedTree> gene_trees = read_trees(in_path);
 

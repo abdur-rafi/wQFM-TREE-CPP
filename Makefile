@@ -9,7 +9,7 @@ else
 endif
 WQFM_TREE_DIR ?= ..
 
-LIB_SRC := src/newick.cpp src/forest.cpp src/scorer.cpp src/consensus.cpp src/trace.cpp src/wqfm.cpp src/thread_pool.cpp src/greedy.cpp src/qscore.cpp src/wscorer.cpp
+LIB_SRC := src/newick.cpp src/forest.cpp src/scorer.cpp src/consensus.cpp src/trace.cpp src/wqfm.cpp src/thread_pool.cpp src/greedy.cpp src/qscore.cpp src/wscorer.cpp src/qfm.cpp
 HEADERS := $(wildcard src/*.hpp)
 
 all: build/wqfm-tree build/qscore build/brute_check build/bench_scorer build/gainsweep
