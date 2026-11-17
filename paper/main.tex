@@ -16,6 +16,38 @@
 \usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds,decorations.pathreplacing}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+% Chart colours: one per tool in every chart (categorical slots 1-3, checked for colour-vision
+% deficiency; the third is below 3:1 on white, so every tool also has its own marker shape, and the
+% tables give the values). Java: a lighter step of the wQFM-TREE-CPP blue.
+\definecolor{cppc}{HTML}{2A78D6}
+\definecolor{tqmcc}{HTML}{EB6834}
+\definecolor{asterc}{HTML}{1BAF7A}
+\definecolor{javac}{HTML}{86B6EF}
+\definecolor{gridc}{HTML}{E1E0D9}
+\definecolor{axisc}{HTML}{C3C2B7}
+\definecolor{inks}{HTML}{52514E}
+\definecolor{inkm}{HTML}{898781}
+\pgfplotsset{
+  viz/.style={scale only axis, axis lines*=left, axis line style={axisc, line width=0.4pt},
+    tick style={draw=none}, grid=major, grid style={gridc, line width=0.3pt},
+    tick label style={font=\footnotesize, color=inks}, label style={font=\footnotesize, color=inks},
+    title style={font=\small\bfseries}, legend cell align=left,
+    legend style={draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={column sep=10pt}}},
+  dotring/.style={mark options={draw=white, line width=0.6pt, fill=#1}},
+  cppdot/.style={only marks, mark=*, mark size=2.8pt, dotring=cppc},
+  tqmcdot/.style={only marks, mark=square*, mark size=2.5pt, dotring=tqmcc},
+  asterdot/.style={only marks, mark=triangle*, mark size=3.3pt, dotring=asterc},
+  javadot/.style={only marks, mark=*, mark size=2.8pt, dotring=javac},
+  condrows/.style={ymin=0.4, ymax=#1+0.6, y dir=reverse, ytick={1,...,#1},
+    yticklabels={{100, 2M, $10^{-6}$}, {200, 500K, $10^{-6}$}, {200, 500K, $10^{-7}$}, {200, 2M, $10^{-6}$},
+      {200, 2M, $10^{-7}$}, {200, 10M, $10^{-6}$}, {200, 10M, $10^{-7}$}, {500, 2M, $10^{-6}$},
+      {1000, 2M, $10^{-6}$}, {All}}},
+  timeaxis/.style={xmin=1, xmax=2e5, xtick={1,10,100,1000,10000,100000},
+    xticklabels={1,10,100,1K,10K,100K}},
+  memaxis/.style={xmin=30, xmax=4000, xtick={50,100,200,500,1000,2000},
+    xticklabels={50,100,200,500,1K,2K}},
+}
 \usepackage[numbers,sort&compress]{natbib}
 \usepackage[hidelinks]{hyperref}
 \usepackage{caption}
@@ -75,14 +107,21 @@ occur; the candidates for the initial bipartition are scored together in one pas
 runs in parallel with output that does not depend on the number of threads. Replaying the
 decisions of the Java program shows that every score and gain agrees to within $10^{-11}$ (relative)
 and that the trees are identical; across 1{,}101 ASTRAL-II runs the species trees are as accurate as
-the published \wqfmtree{} trees. On the machine used for the published timings, with 200--1000 taxa
-and 1000 genes and one thread like the published runs, \cpp{} is 45--90$\times$ faster than the Java
-program, 27--47$\times$ faster than ASTRAL and 3.3--5.9$\times$ faster than TREE-QMC, and needs
-7.6--18$\times$ less memory than the Java program. Eight threads, one per core, make it a further
-4.7--6.4$\times$ faster: it analyses 1{,}000 taxa and 1{,}000 genes in $55\pm24$\,s instead of
-12{,}275\,s, with the same trees as with any of 1 to 16 threads, and it
-completes a replicate that the Java program could not finish in 48\,h in 51 minutes on one thread and
-8 minutes on eight.
+the published \wqfmtree{} trees. \cpp{} also weights gene-tree quartets by branch support and length,
+as weighted ASTRAL does, at the same asymptotic cost per gene tree. We ran all methods on nine ASTRAL-II
+conditions with 100--1000 taxa and 1000 genes (450 replicates) on identical 16-core servers, with one
+thread. There \cpp{} is 37--155$\times$ faster than the Java program, needs 31--66$\times$ less memory and
+is as accurate. Unweighted, it is 3--38$\times$ faster than TREE-QMC and 30--391$\times$ faster than
+ASTRAL-IV. With hybrid weighting it is 5--79$\times$ faster than weighted ASTRAL, and 3--7$\times$ faster
+than weighted TREE-QMC except under high ILS, where it is 1.4--2.3$\times$ slower.
+\todo{final ratios from the re-run with every run pinned to its own cores.} Hybrid weighting lowers its
+missing-branch rate by 8.7\%: the weighted trees are 9.7\% more accurate than weighted ASTRAL's and
+3.8\% less accurate than weighted TREE-QMC's. Sixteen threads make \cpp{} a further 8.0$\times$
+(unweighted) to 11.9$\times$ (weighted) faster, with byte-identical trees for 1 to 32 threads in all
+5{,}400 runs. On the machine used for the published timings, with one thread like the published runs,
+it is 45--90$\times$ faster than the Java program, 27--47$\times$ faster than ASTRAL and
+3.3--5.9$\times$ faster than TREE-QMC. It completes in 51 minutes on one thread a replicate that the
+Java program could not finish in 48\,h.
 
 \noindent\textbf{Availability:} \url{https://github.com/abdur-rafi/wQFM-TREE-CPP}
 \todo{license, archived release (Zenodo DOI)}
@@ -109,7 +148,14 @@ taxa. Its Java implementation, however, needed 3.4\,h for 1000 taxa and 1000 gen
 1KP green plant dataset (1{,}178 taxa, 410 genes), and could not finish one 1000-taxon replicate
 with highly unresolved gene trees within 48\,h \citep{rafi2025wqfmtree}.
 
-Here we show that the same search can be carried out more than two orders of magnitude faster.
+Gene-tree estimation error is the other major source of discordance. Weighted ASTRAL (wASTRAL)
+\citep{zhang2022wastral} weights each quartet of a gene tree by the support of the branches that
+separate its two pairs and by the lengths of the paths to its taxa. This makes the species trees more
+accurate, and TREE-QMC offers the same weights \todo{cite weighted TREE-QMC}. \wqfmtree{} counts
+every gene-tree quartet alike.
+
+Here we show that the same search can be carried out more than two orders of magnitude faster, and
+that it extends to weighted quartets.
 \cpp{} is a reimplementation in C++20 that makes the same decisions as the Java program but
 reorganises the computation behind each of them. Figure~\ref{fig:map} shows where in the search
 each change acts and Table~\ref{tab:summary} summarises them; Section~\ref{sec:methods} explains
@@ -127,8 +173,13 @@ each one against what the Java program did, with examples. Our contributions are
   (Sections~\ref{sec:gains} and~\ref{sec:initial});
 \item \emph{deterministic parallelism}: results are byte-identical for any number of threads
   (Section~\ref{sec:parallel});
+\item \emph{weighted quartets} with the support, length and hybrid weights of wASTRAL. Every resolved
+  quartet is counted once, at the common ancestor of its two anchor nodes, so that the score and all
+  gains still take two passes per gene tree (Section~\ref{sec:weighted});
 \item a \emph{validation methodology} that compares every score and gain with brute-force quartet
-  enumeration and with step-by-step replays of the Java program (Section~\ref{sec:validation}).
+  enumeration and with step-by-step replays of the Java program (Section~\ref{sec:validation});
+\item a \emph{comparison on identical hardware} with the Java program, ASTRAL-IV, wASTRAL and TREE-QMC,
+  unweighted and weighted, on 450 ASTRAL-II replicates (Section~\ref{sec:cloudlab}).
 \end{itemize}
 
 % =============================================================================================
@@ -816,17 +867,84 @@ free, but their results are always combined in the same order.}
 \end{figure}
 
 % ---------------------------------------------------------------------------------------------
+\subsection{Weighted quartets}\label{sec:weighted}
+
+\Before Every quartet of a gene tree counts alike, apart from the weights of the real taxa under
+dummy taxa. A quartet whose topology rests on a poorly supported branch counts as much as one that
+the gene tree resolves with certainty.
+
+\Now With \texttt{--weight support|length|hybrid}, \cpp{} weights each resolved gene-tree quartet as
+wASTRAL does \citep{zhang2022wastral}. A quartet $ab\mid cd$ displayed by a gene tree has two
+\emph{anchor} nodes, where the paths from $a$ and $b$ meet and where those from $c$ and $d$ meet.
+\begin{itemize}
+\item The \emph{support weight} is $1-\prod_e(1-s_e)$ over the branches $e$ between the two anchors,
+  with branch supports rescaled to $[0,1]$: the probability that at least one of these branches is
+  correct.
+\item The \emph{length weight} is $e^{-L}$, where $L$ is the total length of the four paths from the
+  taxa to their anchors.
+\item The \emph{hybrid weight} is their product.
+\end{itemize}
+A branch without support counts as fully supported, and one without length has length zero.
+Unresolved quartets, whose anchors coincide at a polytomy, have weight zero, as in wASTRAL. The score
+is still satisfied minus violated quartets, now summed with these weights and with the weights of the
+real taxa under dummy taxa.
+
+Eq.~\eqref{eq:score} cannot be reused: it obtains the violated quartets as all minus satisfied minus
+unresolved, and with weights the total over the quartets with two taxa on each side is no longer the
+product $w(P_A)\,w(P_B)$. \cpp{} instead counts every resolved quartet once, satisfied or violated, at
+the lowest common ancestor $m$ of its two anchors. There are two cases.
+\begin{itemize}
+\item Its two pairs lie in two different child branches of $m$. The node needs, per branch, the sums
+  over the pairs anchored below it, each discounted by the support along the path from $m$ down to
+  the pair's anchor.
+\item One pair lies in a child branch and the other is split at $m$, its two taxa in two other
+  branches, one of which may be the top branch. The node needs single-taxon sums whose weights are
+  discounted by $e^{-\text{length}}$ along the path to the anchor; these propagate up the tree by
+  multiplication.
+\end{itemize}
+Everything is bottom-up except the single-taxon sums of the top branch, which one top-down pass
+supplies. The gains keep the two passes of Section~\ref{sec:gains}. A node's contribution is
+multilinear in the values of each of its branches, so moving a real taxon changes it exactly by the
+gradient with respect to its branch's values times the change of those values. Summing the gradients
+top-down over each taxon's ancestors makes every real taxon's gain a single discounted path sum.
+
+A dummy taxon is seen only in the top branch by every node with none of its weight below, and there
+the contribution is linear in the dummy taxon's weight. Only the nodes on its ancestor path are
+adjusted for the switch. Each such adjustment costs $\Oh(DL)$ for a node of degree $D$ whose dummy list
+has length $L$, instead of $\Oh(DL^2)$ for recomputing the node. As in the unweighted case, polytomies
+cost time linear in their degree. The sums over pairs of dummy taxa are kept only for pairs on
+opposite sides, and binary nodes with dummy taxa below them have a fused kernel that computes their
+values, contribution and gradients in one pass over the node's dummy lists. \todo{effect of each on
+the running time.}
+
+\Exact Scores and gains agree with brute-force enumeration of weighted quartets to about $10^{-14}$
+and $10^{-12}$, relative; all 16 bugs planted in the weighted code were detected. The weighted search
+is that of Section~\ref{sec:faithful} with weighted scores and gains, and its output is byte-identical
+for any number of threads (Section~\ref{sec:scaling}). Weighted passes do more work per node: with
+one thread, hybrid runs took 5.6$\times$ as long as unweighted runs on average
+(Table~\ref{tab:cl-time}).
+
+% ---------------------------------------------------------------------------------------------
 \subsection{The same search as the published program}\label{sec:faithful}
 
 \cpp{} follows the Java program's search: the same candidate order, the same tie-breaking rules (the
 first real taxon with the largest gain; a dummy taxon only if strictly larger), at most six FM
 passes, and the same absolute threshold of $10^{-5}$ for keeping a longer prefix. Exact ties in a
 gene-tree dataset are broken by floating-point rounding in both programs, and rounding differs
-whenever sums are formed in a different order, so independent runs can differ at exact ties. An
-optional relative threshold (\texttt{--relative-eps}) avoids keeping prefixes whose only gain is
-rounding: at a score scale of $10^7$--$10^8$, a pass that moves every unit (the same bipartition)
-can accumulate a ``gain'' above $10^{-5}$. \cpp{} also accepts the consensus tree and taxon order of
-a Java run, which reproduces that run exactly.
+whenever sums are formed in a different order, so independent runs can differ at exact ties.
+
+\paragraph{Full-flip passes.} A pass whose best prefix moves every unit ends at the same bipartition,
+with the sides swapped. At a score scale of $10^7$--$10^8$ its rounding ``gain'' can exceed
+$10^{-5}$. The Java program then keeps the pass and starts another one, which repeats the same moves,
+since every gain is the same on the swapped bipartition. By default \cpp{} counts such a pass as no
+improvement and ends the subproblem's FM there; \texttt{--fm-keep-flips} restores the Java behaviour,
+and the replays and independent validation runs use it. On ASTRAL-II with 500 and 1000 taxa these
+passes took 17--32\% of the FM work unweighted and 53--62\% weighted. Skipping them made runs
+1.4--2.1$\times$ faster, and the species tree had the same topology in all 150 runs checked (every
+500- and 1000-taxon replicate unweighted, every 500-taxon replicate weighted). An optional relative
+threshold (\texttt{--relative-eps}) removes only some of these passes, since weighted sums are not
+integers. \cpp{} also accepts the consensus tree and taxon order of a Java run, which reproduces that
+run exactly.
 
 % =============================================================================================
 \section{Validation}\label{sec:validation}
@@ -848,8 +966,10 @@ own values, so every number at every level of the recursion is compared even aft
 broken differently. Where \cpp{} would have chosen a different move, the gap between the two gains
 distinguishes near-ties from real disagreements.
 
-\paragraph{Determinism.} Runs at 1 to 8 threads are byte-identical; this is checked on every build,
-and the 396 runs of Section~\ref{sec:scaling} give the same trees with 1, 2, 4, 8, 12 and 16 threads.
+\paragraph{Determinism.} Runs at 1 to 8 threads are byte-identical; this is checked on every build.
+The 396 runs of Section~\ref{sec:scaling} give the same trees with 1, 2, 4, 8, 12 and 16 threads, and
+all 450 replicates of Section~\ref{sec:cloudlab} give byte-identical trees with 1, 2, 4, 8, 16 and 32
+threads, both unweighted and weighted (5{,}400 runs).
 
 % =============================================================================================
 \section{Results}\label{sec:results}
@@ -866,7 +986,9 @@ each, 64\,GB); validation runs and
 the measurements of individual techniques on an Apple M3 laptop (4 performance and 4 efficiency
 cores, 16\,GB, fanless). The runs on the i7 used commit \texttt{0ce05c0}, which does not include
 shared subtrees (Section~\ref{sec:shared}). All published timings that we compare with, of
-\wqfmtree{}, ASTRAL and TREE-QMC, are single-threaded.
+\wqfmtree{}, ASTRAL and TREE-QMC, are single-threaded. The comparison on identical hardware
+(Section~\ref{sec:cloudlab}) adds the ninth ASTRAL-II condition (100 taxa, 2M, $10^{-6}$) and uses all
+50 replicates of each condition with 1000 genes. Every gene tree there contains every taxon.
 
 \subsection{Same decisions as the Java program}
 
@@ -1029,6 +1151,287 @@ unresolved gene trees \citep{rafi2025wqfmtree}. \cpp{} reproduces the published 
 (Robinson--Foulds distance~0 \citep{robinson1981}) in 14.5\,s on the M3 with 8 threads (153\,s on 1
 thread with an earlier version). \todo{time on the i7 machine.}
 
+\subsection{Comparison on identical hardware}\label{sec:cloudlab}
+
+The published timings of other methods come from runs at different times, on varying numbers of
+replicates. We therefore ran every method ourselves on four identical servers.
+\begin{itemize}
+\item \emph{Servers:} CloudLab c6525-25g nodes, each an AMD EPYC 7302P with 16 cores and two hardware
+  threads per core, 128\,GB and Ubuntu 22.04.
+\item \emph{Data:} all 450 replicates of the nine ASTRAL-II conditions (50 each) with 1000 estimated
+  gene trees.
+\item \emph{\cpp{}:} commit \texttt{06b788a}, unweighted and with hybrid weighting.
+\item \emph{TREE-QMC:} v3.0.4 \citep{han2023treeqmc}, unweighted and hybrid.
+\item \emph{ASTER methods:} ASTRAL-IV and wASTRAL with hybrid weighting (wASTRAL-h), both from ASTER
+  at commit \texttt{ddc3dc6} \todo{cite ASTER / ASTRAL-IV}.
+\item \emph{Java program:} \wqfmtree{} under Java~17, with non-quartet type A as published. As in its
+  published pipeline, it was given the gene trees without supports and lengths and their greedy
+  consensus tree.
+\end{itemize}
+All weighted methods were given the same supports. These are the SH-like supports of the gene trees,
+already in $[0,1]$. The about 0.4 branches per gene tree that have no support, above cherries of
+identical sequences, count as fully supported. The Java program ran with a maximum heap of 16\,GB,
+its default on the 64-GB machine of the published timings. Wall time and peak resident memory were
+measured per run.
+
+\paragraph{Timing protocol.} A shared queue scheduled the runs.
+\begin{itemize}
+\item One-thread runs of all methods were packed up to 16 per server, one per core; the Java program
+  ran at most six runs per server.
+\item A multi-threaded run took as many cores as it had threads.
+\end{itemize}
+Packing slows the methods unequally. On a lightly loaded server, replicate 01 of the 100-taxon
+condition ran 1.36$\times$ faster than packed for both ASTRAL-IV (252\,s to 185\,s) and wASTRAL-h
+(352\,s to 257\,s). \cpp{} ran only 1.0--1.1$\times$ faster, also on 200 taxa. Each pair of cores
+shares a 16-MB L3 cache, and ASTER appears more sensitive to sharing it. The time ratios against
+ASTRAL-IV and wASTRAL-h below may therefore be overstated by up to about 1.3$\times$. \todo{replace
+the times with the re-run in which every run has L3-cache groups of cores of its own: one-thread times
+of all methods, ASTER on replicates 01--10.}
+
+\paragraph{Accuracy.} Table~\ref{tab:cl-acc} gives the FN rates, and Figure~\ref{fig:cl-acc} shows
+each method's difference from \cpp{}. The comparisons below are on the replicates that both methods
+finished.
+\begin{itemize}
+\item \emph{Weighting helps every method.} Hybrid weighting lowers the mean FN rate of \cpp{} by
+  8.7\% (213 replicates better, 143 tied, 94 worse; sign test $p=9\times10^{-12}$) and that of
+  TREE-QMC by 8.9\% ($p=10^{-12}$). wASTRAL-h is 3.8\% better than ASTRAL-IV ($p=2\times10^{-9}$).
+\item \emph{Weighted methods.} TREE-QMC is the most accurate. \cpp{} is 3.8\% less accurate (3.75\%
+  against 3.61\%; 83 better, 228 tied, 139 worse; $p=2\times10^{-4}$) and lower only at 100 taxa.
+  wASTRAL-h is 9.7\% less accurate than \cpp{} (4.11\% against 3.71\% on 448 replicates;
+  $p=5\times10^{-10}$) and better only at 200 taxa, 500K, $10^{-7}$.
+\item \emph{Unweighted methods.} The order is the same. TREE-QMC is 3.4\% more accurate than \cpp{}
+  ($p=9\times10^{-5}$), and \cpp{} is 5.7\% more accurate than ASTRAL-IV (4.09\% against 4.34\% on 449
+  replicates; $p=6\times10^{-7}$) and lower in seven of the nine conditions.
+\end{itemize}
+\todo{double-check the wASTRAL-h and ASTRAL-IV settings (support scale, missing supports, search
+options) before submission.}
+
+\begin{table}[t]
+\centering\small
+\caption{Mean FN rate (\%) with 1000 genes, 50 replicates per condition (wASTRAL-h and ASTRAL-IV: 48 at
+1000 taxa, where two replicates of wASTRAL-h, still running after 148\,h, and one of ASTRAL-IV, after
+109\,h, did not finish before the servers were released). C++: \cpp; TQMC: TREE-QMC.}
+\label{tab:cl-acc}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Hybrid weighting} & \multicolumn{3}{c}{Unweighted} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Condition (taxa, height, rate) & C++ & TQMC & wASTRAL & C++ & TQMC & ASTRAL-IV \\
+\midrule
+100, 2M, $10^{-6}$   & 3.04 & 3.08 & 3.39 & 3.31 & 3.29 & 3.33 \\
+200, 500K, $10^{-6}$ & 6.56 & 6.06 & 7.84 & 6.76 & 6.19 & 6.56 \\
+200, 500K, $10^{-7}$ & 6.17 & 5.89 & 5.91 & 6.53 & 6.09 & 6.25 \\
+200, 2M, $10^{-6}$   & 2.93 & 2.92 & 3.25 & 3.17 & 3.10 & 3.40 \\
+200, 2M, $10^{-7}$   & 3.80 & 3.59 & 3.96 & 4.18 & 3.97 & 4.35 \\
+200, 10M, $10^{-6}$  & 1.73 & 1.66 & 2.12 & 1.74 & 1.75 & 2.04 \\
+200, 10M, $10^{-7}$  & 3.51 & 3.49 & 3.89 & 4.25 & 4.46 & 5.03 \\
+500, 2M, $10^{-6}$   & 2.49 & 2.38 & 2.94 & 2.84 & 2.76 & 3.36 \\
+1000, 2M, $10^{-6}$  & 3.53 & 3.46 & 3.69 & 4.18 & 4.11 & 4.72 \\
+\midrule
+All                  & 3.75 & 3.61 & 4.11 & 4.10 & 3.97 & 4.34 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\ref{leg:clacc}\par\smallskip
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1, horizontal sep=6mm, yticklabels at=edge left},
+  viz, condrows=10, width=5.5cm, height=5.2cm, xmin=-0.8, xmax=1.5, xtick={-0.5,0,0.5,1,1.5},
+  xticklabels={$-0.5$,0,0.5,1,1.5},
+  xlabel style={align=center}, xlabel={FN difference (\% points)\\[1pt]{\scriptsize$\leftarrow$ more accurate\qquad less accurate $\rightarrow$}}]
+\nextgroupplot[title={Unweighted}, legend to name=leg:clacc, legend columns=3]
+\draw[axisc, line width=0.4pt] (axis cs:-0.8,9.5) -- (axis cs:1.5,9.5);
+\addplot[inkm, line width=0.7pt] coordinates {(0,0.4) (0,10.6)};
+\addlegendentry{\cpp{} (zero)}
+\addplot[tqmcdot] coordinates {(-0.02,0.85) (-0.566,1.85) (-0.434,2.85) (-0.071,3.85) (-0.212,4.85) (0.01,5.85) (0.212,6.85) (-0.076,7.85) (-0.07,8.85) (-0.136,9.85)};
+\addlegendentry{TREE-QMC}
+\addplot[asterdot] coordinates {(0.02,1.15) (-0.202,2.15) (-0.273,3.15) (0.232,4.15) (0.172,5.15) (0.303,6.15) (0.778,7.15) (0.526,8.15) (0.687,9.15) (0.248,10.15)};
+\addlegendentry{ASTRAL-IV (unweighted), wASTRAL-h (hybrid)}
+\nextgroupplot[title={Hybrid weighting}]
+\draw[axisc, line width=0.4pt] (axis cs:-0.8,9.5) -- (axis cs:1.5,9.5);
+\addplot[inkm, line width=0.7pt] coordinates {(0,0.4) (0,10.6)};
+\addplot[tqmcdot] coordinates {(0.041,0.85) (-0.495,1.85) (-0.283,2.85) (-0.01,3.85) (-0.212,4.85) (-0.071,5.85) (-0.01,6.85) (-0.108,7.85) (-0.074,8.85) (-0.136,9.85)};
+\addplot[asterdot] coordinates {(0.347,1.15) (1.283,2.15) (-0.263,3.15) (0.323,4.15) (0.162,5.15) (0.394,6.15) (0.384,7.15) (0.454,8.15) (0.518,9.15) (0.4,10.15)};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Accuracy relative to \cpp{}: the mean FN rate of each method minus that of \cpp{} with the
+same weighting, on the replicates both finished, in percentage points. Left of zero: more accurate
+than \cpp{}. Values in Table~\ref{tab:cl-acc}.}
+\label{fig:cl-acc}
+\end{figure}
+
+\paragraph{Running time and memory.} Figure~\ref{fig:cl-timemem} and Table~\ref{tab:cl-time} give the
+times and peak memory with one
+thread. Ratios over all runs are ratios of total times on the shared replicates; memory ratios are
+medians of per-replicate ratios.
+\begin{itemize}
+\item \emph{Unweighted,} \cpp{} is the fastest method in every condition. It is 3.0--38$\times$ faster
+  than TREE-QMC (14$\times$ over all runs) and 30--391$\times$ faster than ASTRAL-IV (235$\times$).
+  It needs 1.7$\times$ less memory than TREE-QMC and 5.5$\times$ less than ASTRAL-IV.
+\item \emph{With hybrid weighting,} it is 5.3--79$\times$ faster than wASTRAL-h (49$\times$) and
+  3.0--6.8$\times$ faster than weighted TREE-QMC (2.6$\times$ over all runs).
+\item \emph{The exception is high ILS (500K),} where weighted TREE-QMC is 1.4$\times$ and 2.3$\times$
+  faster. There the recursion creates many dummy taxa, and weighted dummy gains are the most expensive
+  part of a pass (Section~\ref{sec:weighted}).
+\item \emph{Weighted, \cpp{} needs more memory:} about twice as much as weighted TREE-QMC and
+  wASTRAL-h.
+\end{itemize}
+
+\begin{table}[t]
+\centering\small
+\caption{Running time (s, mean) and peak memory (MB, median) with one thread, 1000 genes, on the
+replicates of Table~\ref{tab:cl-acc}. The times against ASTER may be inflated by packing (see the timing
+protocol). Memory of the six 200-taxon conditions: range.}
+\label{tab:cl-time}
+\footnotesize\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Hybrid weighting} & \multicolumn{3}{c}{Unweighted} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Condition (taxa, height, rate) & C++ & TQMC & wASTRAL & C++ & TQMC & ASTRAL-IV \\
+\midrule
+\multicolumn{7}{l}{\emph{Time (s)}} \\
+100, 2M, $10^{-6}$   & 11.4 & 38.0 & 351.7 & 2.5 & 37.5 & 345.4 \\
+200, 500K, $10^{-6}$ & 343.5 & 243.0 & 5{,}556 & 58.6 & 238.3 & 3{,}963 \\
+200, 500K, $10^{-7}$ & 578.2 & 246.9 & 3{,}045 & 80.7 & 245.2 & 2{,}424 \\
+200, 2M, $10^{-6}$   & 39.0 & 213.1 & 1{,}925 & 7.1 & 208.9 & 1{,}634 \\
+200, 2M, $10^{-7}$   & 71.1 & 230.6 & 1{,}988 & 12.6 & 225.8 & 1{,}657 \\
+200, 10M, $10^{-6}$  & 30.1 & 205.1 & 2{,}364 & 5.3 & 201.2 & 1{,}986 \\
+200, 10M, $10^{-7}$  & 40.7 & 217.9 & 1{,}626 & 6.4 & 207.9 & 1{,}416 \\
+500, 2M, $10^{-6}$   & 249.9 & 1{,}385 & 17{,}121 & 37.6 & 1{,}358 & 14{,}702 \\
+1000, 2M, $10^{-6}$  & 1{,}966 & 5{,}984 & 105{,}628 & 383.3 & 5{,}839 & 92{,}936 \\
+\addlinespace
+\multicolumn{7}{l}{\emph{Memory (MB)}} \\
+100                  & 162 & 78 & 78 & 48 & 78 & 256 \\
+200                  & 313--336 & 152--155 & 152 & 86--109 & 152--154 & 507 \\
+500                  & 781 & 383 & 370 & 214 & 381 & 1{,}260 \\
+1000                 & 1{,}550 & 784 & 737 & 424 & 783 & 2{,}515 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\ref{leg:cltm}\par\smallskip
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 2, horizontal sep=6mm, vertical sep=14mm,
+  yticklabels at=edge left}, viz, condrows=9, width=5.5cm, height=4.6cm, xmode=log]
+\nextgroupplot[title={Unweighted}, timeaxis, xlabel={Running time, one thread (s)}, legend to name=leg:cltm, legend columns=3]
+\addplot[cppdot] coordinates {(2.459,0.78) (58.61,1.78) (80.68,2.78) (7.06,3.78) (12.63,4.78) (5.263,5.78) (6.409,6.78) (37.59,7.78) (383.3,8.78)};
+\addlegendentry{\cpp}
+\addplot[tqmcdot] coordinates {(37.47,1) (238.3,2) (245.2,3) (208.9,4) (225.8,5) (201.2,6) (207.9,7) (1358,8) (5839,9)};
+\addlegendentry{TREE-QMC}
+\addplot[asterdot] coordinates {(345.4,1.22) (3963,2.22) (2424,3.22) (1634,4.22) (1657,5.22) (1986,6.22) (1416,7.22) (14700,8.22) (92940,9.22)};
+\addlegendentry{ASTRAL-IV (unweighted), wASTRAL-h (hybrid)}
+\nextgroupplot[title={Hybrid weighting}, timeaxis, xlabel={Running time, one thread (s)}]
+\addplot[cppdot] coordinates {(11.36,0.78) (343.5,1.78) (578.2,2.78) (39,3.78) (71.15,4.78) (30.1,5.78) (40.74,6.78) (249.9,7.78) (1966,8.78)};
+\addplot[tqmcdot] coordinates {(38.01,1) (243,2) (246.9,3) (213.1,4) (230.6,5) (205.1,6) (217.9,7) (1385,8) (5984,9)};
+\addplot[asterdot] coordinates {(351.7,1.22) (5556,2.22) (3045,3.22) (1925,4.22) (1988,5.22) (2364,6.22) (1626,7.22) (17120,8.22) (105600,9.22)};
+\nextgroupplot[memaxis, xlabel={Peak memory (MB)}]
+\addplot[cppdot] coordinates {(47.75,0.78) (107.8,1.78) (109.2,2.78) (90.9,3.78) (94.1,4.78) (86.3,5.78) (85.7,6.78) (213.6,7.78) (423.7,8.78)};
+\addplot[tqmcdot] coordinates {(78.2,1) (154.4,2) (154.5,3) (152.8,4) (153.9,5) (152,6) (152.5,7) (381.1,8) (783.1,9)};
+\addplot[asterdot] coordinates {(255.9,1.22) (507.1,2.22) (507.1,3.22) (507.1,4.22) (507.1,5.22) (507.2,6.22) (507.1,7.22) (1260,8.22) (2515,9.22)};
+\nextgroupplot[memaxis, xlabel={Peak memory (MB)}]
+\addplot[cppdot] coordinates {(161.5,0.78) (334,1.78) (336.2,2.78) (318.1,3.78) (326.6,4.78) (312.9,5.78) (319.9,6.78) (780.7,7.78) (1550,8.78)};
+\addplot[tqmcdot] coordinates {(78.4,1) (154.8,2) (154.6,3) (152.9,4) (154,5) (152.4,6) (152.8,7) (382.6,8) (784.2,9)};
+\addplot[asterdot] coordinates {(77.7,1.22) (151.5,2.22) (151.6,3.22) (151.6,4.22) (151.6,5.22) (151.6,6.22) (151.6,7.22) (370.3,8.22) (736.7,9.22)};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Running time (mean) and peak memory (median) with one thread and 1000 genes, per condition,
+on logarithmic axes; left unweighted, right with hybrid weighting. Each tool keeps its colour and
+marker in every chart. The times of ASTRAL-IV and wASTRAL-h may be inflated by packing (timing
+protocol, Section~\ref{sec:cloudlab}). Values in Table~\ref{tab:cl-time}.}
+\label{fig:cl-timemem}
+\end{figure}
+
+\paragraph{The Java program on the same servers.} Figure~\ref{fig:cl-java} and Table~\ref{tab:cl-java}
+compare the Java program with unweighted \cpp{} on the same replicates.
+\begin{itemize}
+\item \emph{Speed and memory.} \cpp{} is 37--155$\times$ faster with one thread (110$\times$ over all
+  runs) and needs 31--66$\times$ less memory.
+\item \emph{Unfinished runs.} The Java program took up to 20.6\,h on 1000 taxa, and stopped at our
+  24-h limit on four replicates (R06, R08, R32 and R38). \cpp{} completes these in 23--72 minutes
+  (1{,}359--4{,}312\,s).
+\item \emph{Accuracy is the same.} The FN rate is 4.05\% for \cpp{} and 4.01\% for the Java program on
+  the 446 shared replicates (50 better, 326 tied, 70 worse; $p=0.08$).
+\item \emph{Topology.} 284 of the 446 trees have the same topology. Most of the differing trees come
+  from the high-ILS conditions, where ties are common (Section~\ref{sec:faithful}). \todo{check that
+  the consensus trees given to Java (tools/greedy\_consensus.py) equal the built-in ones, or count the
+  differences they explain.}
+\item \emph{Java memory.} Its peak memory (median 1.8--13.2\,GB) is higher than published
+  (2.0--6.7\,GB on the i7), because its heap may grow to 16\,GB. \todo{measure with a tight heap.}
+\end{itemize}
+
+\begin{table}[t]
+\centering\small
+\caption{The Java program and \cpp{} (unweighted, one thread) on the same servers and replicates. Time:
+mean; memory: median; $\times$: ratio of mean times, median of per-replicate memory ratios. At 1000
+taxa, four Java runs stopped at the 24-h limit.}
+\label{tab:cl-java}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+ & & Same & FN (\%) & \multicolumn{3}{c}{Time (s)} & \multicolumn{3}{c}{Memory (MB)} \\
+\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Condition (taxa, height, rate) & Reps & topology & C++ / Java & Java & C++ & $\times$ & Java & C++ & $\times$ \\
+\midrule
+100, 2M, $10^{-6}$   & 50 & 46 & 3.31 / 3.27 & 158 & 2.5 & 64 & 1{,}807 & 48 & 38 \\
+200, 500K, $10^{-6}$ & 50 & 14 & 6.76 / 6.83 & 4{,}113 & 58.6 & 70 & 5{,}202 & 108 & 48 \\
+200, 500K, $10^{-7}$ & 50 & 7 & 6.53 / 6.24 & 2{,}986 & 80.7 & 37 & 5{,}188 & 109 & 46 \\
+200, 2M, $10^{-6}$   & 50 & 44 & 3.17 / 3.15 & 645 & 7.1 & 91 & 5{,}686 & 91 & 61 \\
+200, 2M, $10^{-7}$   & 50 & 31 & 4.18 / 4.07 & 825 & 12.6 & 65 & 5{,}346 & 94 & 56 \\
+200, 10M, $10^{-6}$  & 50 & 50 & 1.74 / 1.74 & 564 & 5.3 & 107 & 5{,}910 & 86 & 66 \\
+200, 10M, $10^{-7}$  & 50 & 42 & 4.25 / 4.29 & 579 & 6.4 & 90 & 5{,}321 & 86 & 61 \\
+500, 2M, $10^{-6}$   & 50 & 27 & 2.84 / 2.82 & 5{,}560 & 37.6 & 148 & 8{,}343 & 214 & 37 \\
+1000, 2M, $10^{-6}$  & 46 & 23 & 3.64 / 3.62 & 29{,}010 & 187.6 & 155 & 13{,}178 & 421 & 31 \\
+\midrule
+All                  & 446 & 284 & 4.05 / 4.01 & & & 110 & & & 50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\ref{leg:cljava}\par\smallskip
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1, horizontal sep=6mm, yticklabels at=edge left},
+  viz, condrows=9, width=5.5cm, height=4.6cm, xmode=log]
+\nextgroupplot[timeaxis, xmax=1e5, xlabel={Running time, one thread (s)}, legend to name=leg:cljava, legend columns=2]
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(2.459,1) (158,1)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(58.61,2) (4113,2)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(80.68,3) (2986,3)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(7.06,4) (645.4,4)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(12.63,5) (825.5,5)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(5.263,6) (563.7,6)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(6.409,7) (579.1,7)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(37.59,8) (5560,8)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(187.6,9) (29010,9)};
+\addplot[javadot] coordinates {(158,1) (4113,2) (2986,3) (645.4,4) (825.5,5) (563.7,6) (579.1,7) (5560,8) (29010,9)};
+\addlegendentry{\wqfmtree{} (Java)}
+\addplot[cppdot] coordinates {(2.459,1) (58.61,2) (80.68,3) (7.06,4) (12.63,5) (5.263,6) (6.409,7) (37.59,8) (187.6,9)};
+\addlegendentry{\cpp}
+\nextgroupplot[xmin=30, xmax=3e4, xtick={100,1000,10000}, xticklabels={100,1K,10K}, xlabel={Peak memory (MB)}]
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(47.75,1) (1807,1)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(107.8,2) (5202,2)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(109.2,3) (5188,3)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(90.9,4) (5686,4)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(94.1,5) (5346,5)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(86.3,6) (5910,6)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(85.7,7) (5321,7)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(213.6,8) (8343,8)};
+\addplot[axisc, line width=1.4pt, forget plot] coordinates {(421.4,9) (13180,9)};
+\addplot[javadot] coordinates {(1807,1) (5202,2) (5188,3) (5686,4) (5346,5) (5910,6) (5321,7) (8343,8) (13180,9)};
+\addplot[cppdot] coordinates {(47.75,1) (107.8,2) (109.2,3) (90.9,4) (94.1,5) (86.3,6) (85.7,7) (213.6,8) (421.4,9)};
+\end{groupplot}
+\end{tikzpicture}
+\caption{The Java program and \cpp{} (unweighted, one thread) on the same servers and replicates: mean
+running time and median peak memory per condition. On these logarithmic axes the length of each bar
+is the ratio: 37--155$\times$ in time and 31--66$\times$ in memory. Values in Table~\ref{tab:cl-java}.}
+\label{fig:cl-java}
+\end{figure}
+
 \subsection{Scaling with the number of threads}\label{sec:scaling}
 
 We repeated the 396 runs of Table~\ref{tab:accuracy1000} with 2, 4, 12 and 16 threads on the same
@@ -1125,6 +1528,110 @@ speed-up. Beyond eight threads, threads share cores.}
 \label{fig:scaling}
 \end{figure}
 
+\paragraph{Sixteen cores, unweighted and weighted.} On the servers of Section~\ref{sec:cloudlab}
+(16 cores, 32 hardware threads), all 450 replicates were run with 1, 2, 4, 8, 16 and 32 threads,
+unweighted and with hybrid weighting (Figure~\ref{fig:threads-epyc}, Table~\ref{tab:threads-epyc}).
+\begin{itemize}
+\item \emph{Same trees.} In all 5{,}400 runs the trees are byte-identical for the six thread counts.
+\item \emph{Overall speed-up.} Sixteen threads are 8.0$\times$ faster than one unweighted and
+  11.9$\times$ weighted, and 32 threads 9.4$\times$ and 13.9$\times$. Weighted passes do more work per
+  node, so the synchronisation after every FM move weighs less.
+\item \emph{Harder inputs scale better,} as on the i7. With 16 threads the speed-up ranges from
+  4.2$\times$ (100 taxa) to 8.6$\times$ (1000 taxa) unweighted, and from 8.2$\times$ to 12.7$\times$
+  weighted, where the high-ILS conditions, with the most dummy taxa, scale best.
+\item \emph{Memory} grows with the number of threads: the median peak at 16 threads is 3.9$\times$
+  (unweighted) and 4.2$\times$ (weighted) that with one.
+\end{itemize}
+\todo{these runs shared servers with other runs: re-run pinned to cores. Add the thread scaling of
+wASTRAL-h and ASTRAL-IV on all replicates (being run).}
+
+\begin{table}[t]
+\centering\small
+\caption{Thread scaling on the 16-core servers (AMD EPYC 7302P, 32 hardware threads), all 450
+replicates with 1000 genes. One thread: mean running time; speed-up: ratio of mean running times.
+In every run the tree is byte-identical for all six thread counts.}
+\label{tab:threads-epyc}
+\footnotesize\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrrrr}
+\toprule
+Condition & 1 thread & \multicolumn{5}{c}{Speed-up with $p$ threads} \\
+\cmidrule(lr){3-7}
+(taxa, height, rate) & (s) & 2 & 4 & 8 & 16 & 32 \\
+\midrule
+\multicolumn{7}{l}{\emph{Unweighted}} \\
+100, 2M, $10^{-6}$   & 2.5   & 1.68 & 2.56 & 3.25 & 4.16 & 4.16 \\
+200, 500K, $10^{-6}$ & 58.6  & 1.77 & 3.05 & 5.04 & 7.57 & 8.59 \\
+200, 500K, $10^{-7}$ & 80.7  & 1.79 & 3.04 & 5.11 & 7.82 & 8.91 \\
+200, 2M, $10^{-6}$   & 7.1   & 1.79 & 2.92 & 4.20 & 5.68 & 5.92 \\
+200, 2M, $10^{-7}$   & 12.6  & 1.76 & 2.83 & 4.29 & 5.71 & 5.95 \\
+200, 10M, $10^{-6}$  & 5.3   & 1.77 & 2.80 & 3.91 & 5.03 & 5.28 \\
+200, 10M, $10^{-7}$  & 6.4   & 1.79 & 2.81 & 4.01 & 5.20 & 5.38 \\
+500, 2M, $10^{-6}$   & 37.6  & 1.83 & 3.01 & 4.74 & 7.17 & 7.72 \\
+1000, 2M, $10^{-6}$  & 383.3 & 1.87 & 3.24 & 5.38 & 8.64 & 10.52 \\
+All runs (total time) & 8.3\,h & 1.84 & 3.15 & 5.17 & 8.03 & 9.39 \\
+\addlinespace
+\multicolumn{7}{l}{\emph{Hybrid weighting}} \\
+100, 2M, $10^{-6}$   & 11.4    & 1.92 & 3.37 & 5.52 & 8.22  & 8.79 \\
+200, 500K, $10^{-6}$ & 343.5   & 1.94 & 3.77 & 6.92 & 12.21 & 14.76 \\
+200, 500K, $10^{-7}$ & 578.2   & 1.95 & 3.81 & 7.08 & 12.69 & 15.64 \\
+200, 2M, $10^{-6}$   & 39.0    & 1.94 & 3.60 & 6.07 & 9.59  & 10.39 \\
+200, 2M, $10^{-7}$   & 71.1    & 1.92 & 3.62 & 6.30 & 10.18 & 11.36 \\
+200, 10M, $10^{-6}$  & 30.1    & 1.95 & 3.58 & 5.89 & 9.12  & 9.86 \\
+200, 10M, $10^{-7}$  & 40.7    & 1.94 & 3.59 & 6.05 & 9.55  & 10.49 \\
+500, 2M, $10^{-6}$   & 249.9   & 1.95 & 3.70 & 6.40 & 10.49 & 11.92 \\
+1000, 2M, $10^{-6}$  & 1{,}966 & 1.99 & 3.87 & 7.12 & 12.16 & 14.00 \\
+All runs (total time) & 46.3\,h & 1.97 & 3.82 & 6.97 & 11.93 & 13.88 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\ref{leg:threads}\par\smallskip
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 1, horizontal sep=10mm}, viz, width=5.6cm, height=4.6cm,
+  xmode=log, ymode=log, log basis x=2, log basis y=2, xmin=0.85, xmax=38, ymin=0.9, ymax=22,
+  xtick={1,2,4,8,16,32}, xticklabels={1,2,4,8,16,32}, ytick={1,2,4,8,16}, yticklabels={1,2,4,8,16},
+  xlabel={Threads}, ylabel={Speed-up over one thread}]
+\nextgroupplot[title={Unweighted}, legend to name=leg:threads, legend columns=3]
+\draw[axisc, line width=0.4pt] (axis cs:16,0.9) -- (axis cs:16,22) node[pos=0.03, anchor=south east, font=\scriptsize, color=inks, inner sep=2pt] {16 cores};
+\addplot[inks, line width=0.5pt, domain=1:16, samples=2] {x};
+\addlegendentry{linear}
+\addplot[inkm!60, line width=0.6pt] coordinates {(1,1.000) (2,1.681) (4,2.556) (8,3.250) (16,4.159) (32,4.159)};
+\addlegendentry{each condition}
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.767) (4,3.053) (8,5.035) (16,7.572) (32,8.589)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.785) (4,3.039) (8,5.109) (16,7.815) (32,8.913)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.789) (4,2.919) (8,4.195) (16,5.684) (32,5.922)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.762) (4,2.831) (8,4.290) (16,5.707) (32,5.950)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.766) (4,2.802) (8,3.907) (16,5.027) (32,5.279)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.785) (4,2.813) (8,4.012) (16,5.201) (32,5.376)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.834) (4,3.011) (8,4.737) (16,7.172) (32,7.717)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.870) (4,3.236) (8,5.383) (16,8.644) (32,10.518)};
+\addplot[cppc, line width=1.4pt, mark=*, mark size=1.9pt, mark options={draw=white, line width=0.5pt, fill=cppc}] coordinates {(1,1.000) (2,1.839) (4,3.148) (8,5.170) (16,8.030) (32,9.386)};
+\addlegendentry{all runs}
+\nextgroupplot[title={Hybrid weighting}, ylabel={}]
+\draw[axisc, line width=0.4pt] (axis cs:16,0.9) -- (axis cs:16,22) node[pos=0.03, anchor=south east, font=\scriptsize, color=inks, inner sep=2pt] {16 cores};
+\addplot[inks, line width=0.5pt, domain=1:16, samples=2] {x};
+\addplot[inkm!60, line width=0.6pt] coordinates {(1,1.000) (2,1.916) (4,3.370) (8,5.519) (16,8.219) (32,8.792)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.944) (4,3.768) (8,6.921) (16,12.213) (32,14.762)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.954) (4,3.807) (8,7.085) (16,12.692) (32,15.644)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.940) (4,3.601) (8,6.066) (16,9.592) (32,10.386)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.922) (4,3.622) (8,6.302) (16,10.179) (32,11.359)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.953) (4,3.577) (8,5.888) (16,9.123) (32,9.856)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.941) (4,3.594) (8,6.050) (16,9.551) (32,10.486)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.951) (4,3.702) (8,6.396) (16,10.486) (32,11.921)};
+\addplot[inkm!60, line width=0.6pt, forget plot] coordinates {(1,1.000) (2,1.989) (4,3.872) (8,7.121) (16,12.161) (32,14.003)};
+\addplot[cppc, line width=1.4pt, mark=*, mark size=1.9pt, mark options={draw=white, line width=0.5pt, fill=cppc}] coordinates {(1,1.000) (2,1.972) (4,3.819) (8,6.966) (16,11.928) (32,13.884)};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Thread scaling of \cpp{} on the 16-core servers: speed-up over one thread for all 450
+replicates with 1000 genes, on logarithmic axes. Blue: all runs (ratio of total running times); grey:
+each condition. At 16 threads the conditions range from 4.2$\times$ to 8.6$\times$ unweighted and from
+8.2$\times$ to 12.7$\times$ weighted. The trees are byte-identical for all thread counts. Values in
+Table~\ref{tab:threads-epyc}.}
+\label{fig:threads-epyc}
+\end{figure}
+
 \subsection{Where the speed comes from}
 
 Table~\ref{tab:techniques} reports measurements of individual techniques on the M3. They were taken
@@ -1173,21 +1680,48 @@ top-level split.}
 % =============================================================================================
 \section{Discussion}\label{sec:discussion}
 
-\cpp{} performs the same search as \wqfmtree{}, and on the ASTRAL-II datasets with 200--1000 taxa and
-1000 genes it is faster than ASTRAL and TREE-QMC even on a single thread, although TREE-QMC still
-needs less memory. \todo{the same comparison with 50 and 200 genes, and on the 2000-taxon condition.}
-The speed comes from doing less work per gene-tree node (closed forms, compression, sparse dummy
-taxa), from avoiding repeated work across the search (one setup per subproblem, batched candidates,
-deferred moves), and from using all cores while keeping results reproducible.
+\cpp{} performs the same search as \wqfmtree{}. On identical hardware it is the fastest of the methods
+we compared, even on a single thread: unweighted in every condition, and weighted in all but the
+high-ILS conditions. Against ASTRAL-IV and wASTRAL it is one to two orders of magnitude faster
+(Section~\ref{sec:cloudlab}). It is more accurate than ASTRAL-IV and wASTRAL-h, and 3--4\% less
+accurate than TREE-QMC, unweighted and weighted. The Java program is as accurate as \cpp{} on the
+same replicates, so this gap belongs to the wQFM search and objective, not to the implementation.
+Because \cpp{} makes full analyses cheap, the gap can now be studied (Section~\ref{sec:oracle}).
+\todo{the same comparison with 50 and 200 genes, and on the 2000-taxon condition.} The speed comes
+from three sources:
+\begin{itemize}
+\item less work per gene-tree node: closed forms, compression and sparse dummy taxa;
+\item no repeated work across the search: one setup per subproblem, batched candidates and deferred
+  moves;
+\item all cores in use, with reproducible results.
+\end{itemize}
+
+\paragraph{Weighted quartets.} Hybrid weighting improves \cpp{} as much as it improves TREE-QMC
+(8.7\% and 8.9\% lower FN rates), and wASTRAL-h less (3.8\%). Its cost is the weighted dummy gains.
+Under high ILS, where the recursion collects many dummy taxa, weighted \cpp{} is 1.4--2.3$\times$
+slower than weighted TREE-QMC with one thread, and it needs about twice the memory of the other
+weighted methods. Weighted runs, however, gain the most from threads: 11.9$\times$ with 16 cores.
 
 \paragraph{Limits of exact search.} Each FM move changes every unit's gain, so an exact search must
 revisit every compressed gene tree after every move; the number of moves, not the cost per move, now
 dominates. The same structure limits parallel efficiency: the threads synchronise after every move, so
 small inputs, with little work between two moves, gain less from more threads than large ones
-(Section~\ref{sec:scaling}). Most of a pass's moves come after its best prefix (55--99\% of the FM work in our traces),
-so stopping a pass after a run of non-improving moves would save most of the FM time, but it changes
-the search and would have to be evaluated for accuracy. Sharing repeated nodes reduces the cost per
-move further on moderately discordant data (Section~\ref{sec:shared}).
+(Section~\ref{sec:scaling}). Sharing repeated nodes reduces the cost per move further on moderately
+discordant data (Section~\ref{sec:shared}).
+
+\paragraph{Stopping passes early.} Most of a pass's work comes after its best prefix. Traces of 85
+ASTRAL-II runs show that:
+\begin{itemize}
+\item 98\% of the cost of FM moves lies after the prefix that is kept;
+\item more than half of the passes find no improvement;
+\item new best prefixes come at most five moves apart, except in rare long climbs.
+\end{itemize}
+Ending a pass after $K=10$ moves without a new best (option \texttt{--fm-patience}) changes the search
+but, on these data, not its accuracy. 88--89\% of the trees were identical, and the FN rate did not
+change: from 4.105\% to 4.089\% unweighted (450 runs, $p=0.36$), and from 3.961\% to 3.954\% with hybrid
+weighting (350 runs with 100 and 200 taxa, $p=1.0$). Runs were 1.3--1.8$\times$ faster at 200 taxa and
+2.7$\times$ (unweighted) to 4.8$\times$ (hybrid) faster at 1000 taxa. The option is off by default, and
+none of our results use it. \todo{keep or drop this paragraph.}
 
 \paragraph{Ties.} Exact ties between candidate bipartitions or moves are common on small subproblems
 and with few genes. Both implementations break them by rounding, so runs that sum in a different
@@ -1195,9 +1729,9 @@ order can return different, equally scoring trees; for exact reproduction of a p
 accepts the consensus tree and the taxon order of that run.
 
 \paragraph{Future work.} Benchmarks on larger datasets (the 2000-taxon ASTRAL-II condition and the
-avian dataset with 363 species and 14{,}972 genes \citep{stiller2024}), thread scaling beyond eight
-cores on servers with uniform cores, and a GPU implementation of the gene-tree passes for very large inputs. \todo{decide
-which of these to include in this paper.}
+avian dataset with 363 species and 14{,}972 genes \citep{stiller2024}), cheaper weighted dummy gains, and
+a GPU implementation of the gene-tree passes for very large inputs. \todo{decide which of these to
+include in this paper.}
 
 \section*{Availability}
 Source code, the validation tools (brute-force checker, Java tracing and replay) and the scripts used
