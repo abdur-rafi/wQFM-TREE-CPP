@@ -17,7 +17,8 @@
 //   --trace       write a step-by-step trace (format shared with the instrumented Java build)
 //   --replay      follow the decisions recorded in a Java trace (validation; implies its taxa order)
 //   --subproblem-log  one tab-separated line per subproblem: real and dummy taxa, score of the initial
-//                 bipartition, score after FM, FM passes, 1 if FM changed the bipartition (analysis)
+//                 bipartition, score after FM, FM passes, 1 if FM changed the bipartition, the weight T of
+//                 the quartets with two units on each side before and after FM (analysis)
 //   -t            threads (default 1); the tree does not depend on it. Every FM move ends with a
 //                 parallel loop, so keep the threads of concurrent jobs within the core count.
 //   --quiet        no progress messages (stderr); --progress N prints the search progress every N seconds
@@ -38,7 +39,8 @@
 //   --weight support|length|hybrid  weighted quartets (as weighted ASTRAL): by 1 - prod(1 - s) over the
 //                 supports s on the path between a quartet's anchors, by exp(-total pendant length), or
 //                 both; --support-scale MIN MAX rescales supports from [MIN, MAX] (default: 0..1, or
-//                 0..100 if any support exceeds 1)
+//                 0..100 if any support exceeds 1); --length-scale C weights by exp(-C * length),
+//                 --support-power P by 1 - prod((1 - s)^P) (default 1 for both)
 
 #include <cctype>
 #include <cmath>
@@ -115,7 +117,8 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
     std::fprintf(stderr, "usage: wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [--write-consensus <file>]\n"
                          "                 [-t threads (default 1)] [--relative-eps] [--fm-patience K] [--fm-keep-flips] [--resolve-polytomies] [--taxa-order <file>] [--trace <file>]\n"
                          "                 [--replay <java trace>] [--no-compress] [--quiet] [--progress <seconds, default 10>]\n"
-                         "                 [--subproblem-log <file>] [--weight support|length|hybrid] [--support-scale MIN MAX]\n");
+                         "                 [--subproblem-log <file>] [--weight support|length|hybrid] [--support-scale MIN MAX]\n"
+                         "                 [--length-scale C] [--support-power P]\n");
     std::exit(2);
 }
 
@@ -126,6 +129,7 @@ int main(int argc, char** argv) {
     SearchOptions opt;
     bool quiet = false, resolve = false;
     double support_max = -1;                     // --support-scale MAX; < 0: from the data
+    double length_scale = 1, support_power = 1;  // --length-scale, --support-power
     opt.progress_secs = 10;
     for (int a = 1; a < argc; ++a) {
         const std::string arg = argv[a];
@@ -149,12 +153,23 @@ int main(int argc, char** argv) {
         else if (arg == "--power") opt.power = std::atof(value().c_str());
         else if (arg == "--dummy-gamma") opt.dummy_gamma = std::atof(value().c_str());
         else if (arg == "--init-kappa") opt.init_kappa = std::atof(value().c_str());
+        else if (arg == "--tqmc-alpha") {
+            const std::string v = value();
+            opt.tqmc = true;
+            opt.tqmc_search = v == "search";
+            opt.tqmc_alpha = v == "ratio" || v == "search" ? -1 : std::atof(v.c_str());
+        }
+        else if (arg == "--tqmc-dscale") opt.tqmc_dscale = std::atof(value().c_str());
+        else if (arg == "--fm-skip-weak") opt.fm_skip_weak = true;
+        else if (arg == "--weak-alpha") opt.weak_alpha = true;
         else if (arg == "--weight") {
             const std::string w = value();
             opt.weighting = w == "support" ? 1 : w == "length" ? 2 : w == "hybrid" ? 3 : -1;
             if (opt.weighting < 0) usage();
         }
         else if (arg == "--support-scale") { opt.support_min = std::atof(value().c_str()); support_max = std::atof(value().c_str()); }
+        else if (arg == "--length-scale") length_scale = std::atof(value().c_str());
+        else if (arg == "--support-power") support_power = std::atof(value().c_str());
         else if (arg == "-t") opt.threads = std::max(1, std::atoi(value().c_str()));
         else usage();
     }
@@ -193,7 +208,18 @@ int main(int argc, char** argv) {
             opt.support_max = support_max;
             log(std::to_string(with) + " of " + std::to_string(internal) + " internal branches have supports (max " +
                 std::to_string(smax) + "); rescaling from [" + std::to_string(opt.support_min) + ", " + std::to_string(opt.support_max) + "]");
+            if (support_power != 1.0) {                // on the data, so that everything built from it sees the same values
+                for (double& s : forest.supp) {
+                    if (std::isnan(s)) continue;
+                    const double t = std::min(1.0, std::max(0.0, (s - opt.support_min) / (opt.support_max - opt.support_min)));
+                    s = 1.0 - std::pow(1.0 - t, support_power);
+                }
+                opt.support_min = 0;
+                opt.support_max = 1;
+            }
         }
+        if ((opt.weighting & 2) && length_scale != 1.0)
+            for (double& l : forest.blen) l *= length_scale;
         std::vector<char> seen(taxa.size(), 0);
         for (int t : forest.taxon) if (t >= 0) seen[t] = 1;
         for (int t = 0; t < taxa.size(); ++t)
@@ -223,6 +249,7 @@ int main(int argc, char** argv) {
         ConsensusPartitioner cons(parse_newick(cons_newick), taxa);
         cons.set_objective(opt.kappa, opt.power);
         cons.set_init_kappa(opt.init_kappa);
+        if (opt.tqmc || opt.weak_alpha) cons.set_tqmc(opt.tqmc_alpha, forest.k, opt.tqmc_dscale, opt.tqmc);
         std::unique_ptr<Trace> trace;
         if (!trace_path.empty()) {
             trace = std::make_unique<Trace>(trace_path);
@@ -249,6 +276,10 @@ int main(int argc, char** argv) {
                      taxa.size(), forest.k, forest.nodes(), st.subproblems, st.passes, st.moves, st.threads, secs);
         std::fprintf(stderr, "time (summed over threads): initial bipartitions %.2f s, FM passes %.2f s, subproblem setup %.2f s\n",
                      st.t_initial, st.t_fm, st.t_setup);
+        if (opt.tqmc_search)
+            std::fprintf(stderr, "search over alpha: %ld of %ld subproblems without a positive cut\n", st.tqmc_unresolved, st.subproblems);
+        if (opt.fm_skip_weak || opt.weak_alpha)
+            std::fprintf(stderr, "weak subproblems: %ld of %ld; without a positive cut at alpha < 3: %ld\n", st.weak, st.subproblems, st.tqmc_unresolved);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

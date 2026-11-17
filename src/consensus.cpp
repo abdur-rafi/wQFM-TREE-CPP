@@ -84,7 +84,9 @@ void ConsensusPartitioner::balance_root() {
 }
 
 void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& scorer, const DummyPool& pool,
-                                Trace* trace, const Replay* replay) const {
+                                Trace* trace, const Replay* replay, double alpha) const {
+    const bool tqmc = tqmc_ || !std::isnan(alpha);
+    if (std::isnan(alpha)) alpha = tqmc_alpha_;
     const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size());
     const std::string key = (trace || replay) ? sub_key(sp, pool) : std::string();   // O(n): only when needed
     if (trace) trace->line("P " + key);
@@ -175,7 +177,19 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
         }
     }
     std::vector<double> score;
-    if (power_ == 0) {
+    if (tqmc) {                              // 2F (kappa 0) and 2F - T (kappa 1), the unit counts from the sides
+        std::vector<double> s1;
+        scorer.set_kappa(0);
+        scorer.scores(batch, score);
+        scorer.set_kappa(1);
+        scorer.scores(batch, s1);
+        const size_t n = static_cast<size_t>(R + D);
+        for (size_t q = 0; q < score.size(); ++q) {
+            double a = 0;
+            for (size_t u = 0; u < n; ++u) a += batch.sides[q * n + u] == 0;
+            score[q] = tqmc_objective(score[q], score[q] - s1[q], a, static_cast<double>(n) - a, tqmc_k_, alpha, tqmc_dscale_);
+        }
+    } else if (power_ == 0) {
         const double k = scorer.kappa();
         if (init_kappa_ >= 0) scorer.set_kappa(init_kappa_);
         scorer.scores(batch, score);
@@ -204,7 +218,7 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
             max_s = std::max(max_s, score[q]);
             mag = std::max(mag, std::fabs(score[q]));
         }
-        const double tol = 1e-9 * mag + (power_ == 0 ? 1e-16 * scorer.scale() : 0.0);
+        const double tol = 1e-9 * mag + (power_ == 0 && !tqmc ? 1e-16 * scorer.scale() : 0.0);
         for (const auto& [c, q] : cands) {
             if (score[q] >= max_s - tol) {
                 candidate(c, best_r, best_d);

@@ -52,6 +52,15 @@ struct SearchOptions {
     // dummy-taxon weights by dummy_gamma (Scorer::set_dummy_gamma).
     double kappa = 1, power = 0, dummy_gamma = 0;
     double init_kappa = -1;    // kappa for scoring the initial-bipartition candidates (< 0: kappa)
+    bool tqmc = false;         // experimental: tqmc_objective (units.hpp) instead, with tqmc_alpha (< 0: the ratio)
+    double tqmc_alpha = -1, tqmc_dscale = 1;
+    bool tqmc_search = false;  // with tqmc: TREE-QMC's search over alpha per subproblem (Search::search_alpha)
+    // Experimental, weak subproblems (no side with one unit, objective <= 0: no split with more satisfied than
+    // violated quartets): fm_skip_weak keeps such an initial bipartition (no FM; an initial one-unit side, which wins when
+    // every other candidate scores <= 0, is replaced by the best candidate with 2+ units per side); weak_alpha, when FM ends weak, runs
+    // the search over alpha in [0, 3) (TREE-QMC lowers alpha below 3 where no cut is positive) and keeps the
+    // FM bipartition if no alpha qualifies
+    bool fm_skip_weak = false, weak_alpha = false;
     // weighted quartets (WScorer): 0 off, 1 support, 2 length, 3 both; supports rescaled from [smin, smax]
     int weighting = 0;
     double support_min = 0, support_max = 1;
@@ -59,6 +68,8 @@ struct SearchOptions {
 
 struct SearchStats {
     long subproblems = 0, passes = 0, moves = 0;
+    long tqmc_unresolved = 0;   // tqmc_search, weak_alpha: subproblems where no alpha gave a positive cut
+    long weak = 0;              // fm_skip_weak, weak_alpha: weak subproblems
     double t_setup = 0, t_initial = 0, t_fm = 0;   // seconds summed over threads
     int threads = 1;
 };
@@ -84,7 +95,8 @@ private:
     // (child subproblems derive their forest from the parent's: pass the parent scorer and the side)
     std::unique_ptr<IScorer> prepare(Subproblem& sp, const IScorer* parent, int side);
     SpeciesTree recurse(Subproblem& sp, std::unique_ptr<IScorer> sc);
-    bool fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp);
+    bool fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp, double alpha);
+    bool search_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes);
     std::unique_ptr<IScorer> acquire();
     void release(std::unique_ptr<IScorer> sc);
     void add_time(double& total, double secs);
@@ -107,11 +119,17 @@ private:
     std::FILE* sublog_ = nullptr;
     std::mutex log_mu_;
     double kappa_ = 1, power_ = 0, gamma_ = 0;
+    bool tqmc_ = false, tqmc_search_ = false;
+    double tqmc_dscale_ = 1;
+    double fm_alpha_;                             // --tqmc-alpha with tqmc, else NaN (the default objective)
+    bool fm_skip_weak_ = false, weak_alpha_ = false;
+    int side0_units(IScorer& sc) const;
     int weighting_ = 0;
     double smin_ = 0, smax_ = 1;
-    double objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd);
-    double objective_value(IScorer& sc);
-    std::atomic<long> subproblems_{0}, passes_{0}, moves_{0};
+    // alpha: tqmc_objective's (the search passes each one it tries; otherwise fm_alpha_), NaN: the default objective
+    double objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd, double alpha);
+    double objective_value(IScorer& sc, double alpha);
+    std::atomic<long> subproblems_{0}, passes_{0}, moves_{0}, tqmc_unresolved_{0}, weak_{0};
     double t_setup_ = 0, t_initial_ = 0, t_fm_ = 0;
 };
 

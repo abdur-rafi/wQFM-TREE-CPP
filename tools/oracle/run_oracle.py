@@ -105,7 +105,7 @@ def fm_stats(path):
         for line in f:
             if line.startswith('#'):
                 continue
-            _, dummies, s0, s1, _, ch = line.split('\t')
+            _, dummies, s0, s1, _, ch = line.rstrip('\n').split('\t')[:6]
             n += 1
             changed += int(ch)
             if int(dummies) == 0:                # the top-level subproblem

@@ -65,6 +65,19 @@ private:
 };
 
 // The units of one divide step, in the Java order (it determines tie-breaking), and their bipartition.
+// Experimental objective after TREE-QMC's cut weight (--tqmc-alpha), from 2F and T of the scorer (kappa 0 and 1) and the
+// numbers of units a and b on the two sides. It assumes binary gene trees that contain every taxon: then S = F,
+// V = T - F, and the quartets with three units on one side, D, are k (C(a,3) b + a C(b,3)) for k gene trees.
+// alpha >= 0: 4S + (2 - 2 alpha) V + (2 - alpha) D. alpha < 0: (4S + 2V + 2D) / (2V + D), the largest alpha for which the
+// weight is positive, which TREE-QMC's search over alpha maximises.
+inline double tqmc_objective(double f2, double T, double a, double b, double k, double alpha, double dscale = 1.0) {
+    const double S = f2 / 2, V = T - S;
+    const double D = dscale * k * (a * (a - 1) * (a - 2) / 6 * b + a * b * (b - 1) * (b - 2) / 6);
+    if (alpha >= 0) return 4 * S + (2 - 2 * alpha) * V + (2 - alpha) * D;
+    const double den = 2 * V + D;
+    return den > 0 ? (4 * S + 2 * V + 2 * D) / den : 0.0;
+}
+
 struct Subproblem {
     std::vector<int> reals;          // taxon ids
     std::vector<int> dummies;        // DummyPool ids

@@ -94,8 +94,11 @@ Search::Search(const Forest& f, const ConsensusPartitioner& cons, Trace* trace, 
                const SearchOptions& opt)
     : F_(f), cons_(cons), trace_(trace), replay_(replay), compress_(opt.compress), relative_eps_(opt.relative_eps),
       fm_patience_(opt.fm_patience), fm_skip_flips_(opt.fm_skip_flips), progress_secs_(opt.progress_secs), t_start_(std::chrono::steady_clock::now()), sublog_(opt.subproblem_log),
-      kappa_(opt.kappa), power_(opt.power), gamma_(opt.dummy_gamma), weighting_(opt.weighting), smin_(opt.support_min), smax_(opt.support_max) {
-    if (sublog_) std::fprintf(sublog_, "# reals\tdummies\tinitial_score\tfinal_score\tfm_passes\tchanged\n");
+      kappa_(opt.kappa), power_(opt.power), gamma_(opt.dummy_gamma), tqmc_(opt.tqmc), tqmc_search_(opt.tqmc && opt.tqmc_search),
+      tqmc_dscale_(opt.tqmc_dscale), fm_alpha_(opt.tqmc ? opt.tqmc_alpha : std::nan("")),
+      fm_skip_weak_(opt.fm_skip_weak), weak_alpha_(opt.weak_alpha), weighting_(opt.weighting), smin_(opt.support_min), smax_(opt.support_max) {
+    if ((tqmc_search_ || weak_alpha_) && (trace || replay)) throw std::runtime_error("the search over alpha cannot be traced or replayed");
+    if (sublog_) std::fprintf(sublog_, "# reals\tdummies\tinitial_score\tfinal_score\tfm_passes\tchanged\tinitial_T\tfinal_T\n");
     next_report_ns_ = static_cast<long long>(opt.progress_secs * 1e9);
     if (opt.threads > 1) threads_ = std::make_unique<ThreadPool>(opt.threads);
     tasks_ = opt.threads > 1 && !trace && !replay;
@@ -108,6 +111,8 @@ SearchStats Search::stats() const {
     st.subproblems = subproblems_;
     st.passes = passes_;
     st.moves = moves_;
+    st.tqmc_unresolved = tqmc_unresolved_;
+    st.weak = weak_;
     st.t_setup = t_setup_;
     st.t_initial = t_initial_;
     st.t_fm = t_fm_;
@@ -135,12 +140,26 @@ std::unique_ptr<IScorer> Search::acquire() {
     } else {
         sc = std::make_unique<Scorer>(F_, compress_);
     }
-    sc->set_kappa(power_ == 0 ? kappa_ : 1.0);   // a normalised objective combines kappa 0 and 1 itself
+    sc->set_kappa(power_ == 0 && !tqmc_ ? kappa_ : 1.0);   // a normalised objective combines kappa 0 and 1 itself
     sc->set_dummy_gamma(gamma_);
     return sc;
 }
 
-double Search::objective_value(IScorer& sc) {
+int Search::side0_units(IScorer& sc) const {
+    int a = 0;
+    for (int i = 0; i < sc.reals(); ++i) a += sc.part_real(i) == 0;
+    for (int j = 0; j < sc.dummies(); ++j) a += sc.part_dummy(j) == 0;
+    return a;
+}
+
+double Search::objective_value(IScorer& sc, double alpha) {
+    if (!std::isnan(alpha)) {
+        sc.set_kappa(0);
+        const double s0 = sc.score();
+        sc.set_kappa(1);
+        const int a = side0_units(sc), n = sc.reals() + sc.dummies();
+        return tqmc_objective(s0, s0 - sc.score(), a, n - a, F_.k, alpha, tqmc_dscale_);
+    }
     if (power_ == 0) return sc.score();
     sc.set_kappa(0);
     const double s0 = sc.score();
@@ -151,7 +170,22 @@ double Search::objective_value(IScorer& sc) {
 
 // The objective (2F - kappa T) / T^power and every unit's gain. With power 0 the scorer computes it
 // directly; otherwise two passes give 2F (kappa 0) and 2F - T (kappa 1), hence F, T and their changes.
-double Search::objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd) {
+double Search::objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd, double alpha) {
+    if (!std::isnan(alpha)) {                 // a unit that moves changes the unit counts by one
+        std::vector<double> fr, fd;
+        sc.set_kappa(0);
+        const double s0 = sc.gains(fr, fd);
+        sc.set_kappa(1);
+        const double s1 = sc.gains(gr, gd);
+        const int a = side0_units(sc), n = sc.reals() + sc.dummies();
+        auto obj = [&](double f2, double t, int a1) { return tqmc_objective(f2, t, a1, n - a1, F_.k, alpha, tqmc_dscale_); };
+        const double T = s0 - s1, cur = obj(s0, T, a);
+        for (size_t i = 0; i < gr.size(); ++i)
+            gr[i] = obj(s0 + fr[i], T + fr[i] - gr[i], sc.part_real(static_cast<int>(i)) == 0 ? a - 1 : a + 1) - cur;
+        for (size_t j = 0; j < gd.size(); ++j)
+            gd[j] = obj(s0 + fd[j], T + fd[j] - gd[j], sc.part_dummy(static_cast<int>(j)) == 0 ? a - 1 : a + 1) - cur;
+        return cur;
+    }
     if (power_ == 0) return sc.gains(gr, gd);
     std::vector<double> fr, fd;
     sc.set_kappa(0);
@@ -220,36 +254,72 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
 
     const auto t0 = Clock::now();
     sc->set_partition(sp.part_r, sp.part_d);
-    double initial_score = 0;
+    double initial_score = 0, initial_T = 0;
     std::vector<int8_t> init_r, init_d;
+    auto total = [](IScorer& s) {              // T: the weight of the quartets with two units on each side
+        const double k = s.kappa();
+        s.set_kappa(0);
+        const double s0 = s.score();
+        s.set_kappa(1);
+        const double t = s0 - s.score();
+        s.set_kappa(k);
+        return t;
+    };
     if (sublog_) {
-        initial_score = objective_value(*sc);
+        initial_score = objective_value(*sc, fm_alpha_);
+        initial_T = total(*sc);
         init_r = sp.part_r;
         init_d = sp.part_d;
     }
     size_t pass = 0;
-    for (int itr = 0;;) {                      // QFM2.recurse: while(oneInteration) if(++itr > 5) break
+    auto weak = [&] {                          // no side with one unit (FM must move it) and objective <= 0
+        const int a = side0_units(*sc), n = sc->reals() + sc->dummies();
+        return a > 1 && n - a > 1 && objective_value(*sc, fm_alpha_) <= 0;
+    };
+    bool skip = false;
+    if (fm_skip_weak_) {
+        const int a = side0_units(*sc), n = sc->reals() + sc->dummies();
+        if (a == 1 || n - a == 1) {            // a one-unit side scores 0: every candidate with 2+ units per side scored <= 0
+            cons_.make(sp, false, *sc, pool_, nullptr, nullptr);
+            sc->set_partition(sp.part_r, sp.part_d);
+        }
+        skip = weak();
+        if (skip) ++weak_;
+    }
+    if (tqmc_search_) {
+        if (!search_alpha(sp, *sc, 0, 6, pass)) ++tqmc_unresolved_;
+    } else if (!skip) for (int itr = 0;;) {    // QFM2.recurse: while(oneInteration) if(++itr > 5) break
         const Replay::Pass* rp = nullptr;
         if (rs) {
             if (pass >= rs->passes.size()) throw std::runtime_error("replay: more FM passes than in the Java trace");
             rp = &rs->passes[pass];
         }
         ++pass;
-        if (!fm_pass(sp, *sc, rp)) break;
+        if (!fm_pass(sp, *sc, rp, fm_alpha_)) break;
         if (++itr > 5) break;
+    }
+    if (weak_alpha_ && weak()) {
+        ++weak_;
+        std::vector<int8_t> r(sp.reals.size()), d(sp.dummies.size());
+        for (size_t i = 0; i < r.size(); ++i) r[i] = static_cast<int8_t>(sc->part_real(static_cast<int>(i)));
+        for (size_t j = 0; j < d.size(); ++j) d[j] = static_cast<int8_t>(sc->part_dummy(static_cast<int>(j)));
+        if (!search_alpha(sp, *sc, 0, 3, pass)) {
+            ++tqmc_unresolved_;
+            sc->set_partition(r, d);
+        }
     }
     add_time(t_fm_, since(t0));
     for (size_t i = 0; i < sp.reals.size(); ++i) sp.part_r[i] = static_cast<int8_t>(sc->part_real(static_cast<int>(i)));
     for (size_t j = 0; j < sp.dummies.size(); ++j) sp.part_d[j] = static_cast<int8_t>(sc->part_dummy(static_cast<int>(j)));
     if (trace_) trace_->line("F " + part_bits(sp.part_r, sp.part_d));
     if (sublog_) {
-        const double final_score = objective_value(*sc);
+        const double final_score = objective_value(*sc, fm_alpha_);
         bool same = true, flipped = true;         // the same bipartition, or its sides swapped
         for (size_t i = 0; i < init_r.size(); ++i) { same &= init_r[i] == sp.part_r[i]; flipped &= init_r[i] != sp.part_r[i]; }
         for (size_t j = 0; j < init_d.size(); ++j) { same &= init_d[j] == sp.part_d[j]; flipped &= init_d[j] != sp.part_d[j]; }
         std::lock_guard<std::mutex> lk(log_mu_);
-        std::fprintf(sublog_, "%zu\t%zu\t%.17g\t%.17g\t%zu\t%d\n", sp.reals.size(), sp.dummies.size(), initial_score,
-                     final_score, pass, same || flipped ? 0 : 1);
+        std::fprintf(sublog_, "%zu\t%zu\t%.17g\t%.17g\t%zu\t%d\t%.17g\t%.17g\n", sp.reals.size(), sp.dummies.size(),
+                     initial_score, final_score, pass, same || flipped ? 0 : 1, initial_T, total(*sc));
     }
 
     // divide: each side gets a new dummy taxon standing for the other side
@@ -286,9 +356,50 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
     return join(t[0], fresh[0], t[1], fresh[1]);
 }
 
+// TREE-QMC's search over alpha (Graph::get_cut): bisect alpha in [lower, upper] ([0, 6] in TREE-QMC) down to a
+// width of 0.1 and keep the bipartition of the largest alpha whose cut weight, 4S + (2 - 2 alpha) V + (2 - alpha) D,
+// is positive with at least 2 units per side. Each alpha gets its own initial bipartition (the consensus
+// candidates compared at that alpha) and FM passes (counted in passes). Returns false if no alpha qualifies
+// (TREE-QMC leaves the subproblem unresolved); the bipartition is then the one of the smallest alpha tried.
+bool Search::search_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes) {
+    const int n = sc.reals() + sc.dummies();
+    std::vector<int8_t> keep_r, keep_d;
+    bool found = false;
+    while (lower + 0.1 < upper) {
+        const double alpha = (lower + upper) / 2;
+        cons_.make(sp, true, sc, pool_, nullptr, nullptr, alpha);
+        sc.set_partition(sp.part_r, sp.part_d);
+        for (int itr = 0;;) {
+            ++passes;
+            if (!fm_pass(sp, sc, nullptr, alpha)) break;
+            if (++itr > 5) break;
+        }
+        sc.set_kappa(0);
+        const double s0 = sc.score();
+        sc.set_kappa(1);
+        const double T = s0 - sc.score();
+        const int a = side0_units(sc);
+        const double w = tqmc_objective(s0, T, a, n - a, F_.k, alpha, tqmc_dscale_);
+        const double mag = tqmc_objective(s0, T, a, n - a, F_.k, 0, tqmc_dscale_);   // 4S + 2V + 2D
+        if (w > 1e-9 * mag && a > 1 && n - a > 1) {
+            lower = alpha;
+            found = true;
+            keep_r.resize(sp.reals.size());
+            keep_d.resize(sp.dummies.size());
+            for (size_t i = 0; i < keep_r.size(); ++i) keep_r[i] = static_cast<int8_t>(sc.part_real(static_cast<int>(i)));
+            for (size_t j = 0; j < keep_d.size(); ++j) keep_d[j] = static_cast<int8_t>(sc.part_dummy(static_cast<int>(j)));
+        } else {
+            upper = alpha;
+        }
+    }
+    if (found) sc.set_partition(keep_r, keep_d);
+    sc.set_kappa(power_ == 0 && !tqmc_ ? kappa_ : 1.0);   // as acquire() left it
+    return found;
+}
+
 // One FM pass (QFM2.oneInteration + swapMax): repeatedly move the unlocked unit with the largest gain
 // out of a side with more than 2 units, then keep the prefix with the largest cumulative gain.
-bool Search::fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp) {
+bool Search::fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp, double alpha) {
     const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size());
     int cnt[2] = {0, 0};
     for (int i = 0; i < R; ++i) ++cnt[sc.part_real(i)];
@@ -302,7 +413,7 @@ bool Search::fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp) {
     int max_idx = -1;
 
     for (size_t step = 0;; ++step) {
-        objective_gains(sc, gr, gd);
+        objective_gains(sc, gr, gd, alpha);
         int best = -1;
         double bg = 0;
         bool dum = false;
