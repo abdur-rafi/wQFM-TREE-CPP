@@ -2,6 +2,7 @@
 
 #include "wscorer.hpp"
 #include "exact.hpp"
+#include "similarity.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -125,6 +126,24 @@ Search::Search(const Forest& f, const ConsensusPartitioner& cons, Trace* trace, 
         if (exact_log_)
             std::fprintf(exact_log_, "# reals\tdummies\tmethod\tfm_score\tbest_score\treplaced\tseconds\tbest_from\tverified_best\tcandidates\n");
     }
+    sim_ = opt.sim;
+    no_fm_ = opt.no_fm;
+    sim_log_ = opt.sim_log;
+    sim_ratio_ = opt.sim_ratio;
+    if (sim_ratio_ && (!sim_ || !no_fm_)) throw std::runtime_error("--sim-ratio needs --sim-starts and --no-fm");
+    if (sim_ratio_ && (kappa_ != 1 || opt.dummy_gamma != 0 || opt.weighting))
+        throw std::runtime_error("--sim-ratio needs the default objective (unweighted, --kappa 1, --dummy-gamma 0)");
+    if (sim_ || no_fm_) {
+        if (opt.power != 0 || opt.tqmc || opt.fm_skip_weak || opt.weak_alpha)
+            throw std::runtime_error("--sim-starts and --no-fm need an objective the scorer computes directly (no --power, --tqmc-alpha, "
+                                     "--fm-skip-weak, --weak-alpha)");
+        if (trace || replay) throw std::runtime_error("--sim-starts and --no-fm cannot be traced or replayed");
+        if (no_fm_ && (cons_fm_ > 0 || init_local_ > 0 || init_starts_ > 0 || (init_exact_ > 0 && !exact_no_fm_)))
+            throw std::runtime_error("--no-fm: --cons-fm, --init-local, --init-starts and --init-exact without --exact-no-fm run FM");
+        if (sim_log_)
+            std::fprintf(sim_log_, "# reals\tdummies\tcons_score\tbest_score\treplaced\tfrom\tcandidates\tseconds\t"
+                                   "nj_dist\tnj_quartet\tmds_dist\tmds_quartet\tgene\n");
+    }
     next_report_ns_ = static_cast<long long>(opt.progress_secs * 1e9);
     if (opt.threads > 1) threads_ = std::make_unique<ThreadPool>(opt.threads);
     tasks_ = opt.threads > 1 && !trace && !replay;
@@ -147,6 +166,8 @@ SearchStats Search::stats() const {
     st.local_better = local_better_;
     st.cons = consfm_;
     st.cons_better = consfm_better_;
+    st.sim = sim_n_;
+    st.sim_better = sim_better_;
     st.t_setup = t_setup_;
     st.t_initial = t_initial_;
     st.t_fm = t_fm_;
@@ -253,6 +274,7 @@ std::unique_ptr<IScorer> Search::prepare(Subproblem& sp, const IScorer* parent, 
     add_time(t_setup_, since(t0));
     t0 = Clock::now();
     cons_.make(sp, true, *sc, pool_, trace_, replay_);   // Java passes allowSingleton = true
+    if (sim_ || no_fm_) sim_start(sp, *sc);
     add_time(t_initial_, since(t0));
     return sc;
 }
@@ -310,7 +332,7 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
         const int a = side0_units(*sc), n = sc->reals() + sc->dummies();
         return a > 1 && n - a > 1 && objective_value(*sc, fm_alpha_) <= 0;
     };
-    bool skip = exact_no_fm_ && static_cast<int>(sp.size()) <= init_exact_;   // the best of all bipartitions instead
+    bool skip = (exact_no_fm_ && static_cast<int>(sp.size()) <= init_exact_) || no_fm_;   // the best of all bipartitions / the start instead
     if (fm_skip_weak_) {
         const int a = side0_units(*sc), n = sc->reals() + sc->dummies();
         if (a == 1 || n - a == 1) {            // a one-unit side scores 0: every candidate with 2+ units per side scored <= 0
@@ -594,6 +616,114 @@ void Search::best_start(Subproblem& sp, IScorer& sc, size_t& passes) {
         std::lock_guard<std::mutex> lk(log_mu_);
         std::fprintf(exact_log_, "%d\t%d\t%c\t%.17g\t%.17g\t%d\t%.3f\t%d\t%.17g\t%d\n", R, D, method, fm, best, replaced ? 1 : 0,
                      since(t0), replaced ? from : -1, verified, ncand);
+    }
+}
+
+// sim / no_fm (SearchOptions), after the consensus initial bipartition: with no_fm a one-unit side is not allowed
+// (FM would move it), so the best consensus candidate with 2+ units per side replaces it; with sim, the best-scoring
+// similarity candidate replaces the start if it scores higher (ties: the consensus one).
+void Search::sim_start(Subproblem& sp, IScorer& sc) {
+    const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size()), m = R + D;
+    const auto t0 = Clock::now();
+    if (no_fm_) {
+        int a = 0;
+        for (int8_t x : sp.part_r) a += x;
+        for (int8_t x : sp.part_d) a += x;
+        if (a < 2 || m - a < 2) cons_.make(sp, false, sc, pool_, nullptr, nullptr);
+    }
+    if (!sim_) return;
+    ++sim_n_;
+    if (sim_ratio_) {
+        // the consensus candidates with 2+ units per side, then the similarity ones, all judged by the ratio
+        std::vector<int8_t> all, sides;
+        std::vector<int> kinds;
+        cons_.make(sp, false, sc, pool_, nullptr, nullptr, std::numeric_limits<double>::quiet_NaN(), &all);
+        const size_t ncons = m ? all.size() / m : 0;
+        sim_->candidates(sp, pool_, &sc.forest(), sides, kinds);
+        all.insert(all.end(), sides.begin(), sides.end());
+        const size_t count = m ? all.size() / m : 0;
+        if (!count) return;                       // keep the consensus start
+        std::vector<double> s0, s1;               // 2F and 2F - T of each candidate
+        sc.set_kappa(0);
+        score_sides(sc, R, D, all, s0);
+        sc.set_kappa(1);
+        score_sides(sc, R, D, all, s1);
+        auto ratio = [&](size_t q) {
+            const double f2 = s0[q], T = s0[q] - s1[q];
+            if (sim_ratio_ == 3) {
+                int a = 0;
+                for (int u = 0; u < m; ++u) a += all[q * m + u] == 0;
+                return tqmc_objective(f2, T, a, m - a, F_.k, -1.0, tqmc_dscale_);
+            }
+            if (!(T > 0)) return -std::numeric_limits<double>::infinity();
+            return sim_ratio_ == 1 ? f2 / 2 / T : (f2 - T) / std::sqrt(T);
+        };
+        const double nan = std::nan("");
+        double src[SimilarityStarts::kSources];
+        for (double& x : src) x = nan;
+        size_t best = 0;
+        double bv = ratio(0), cons_best = ncons ? bv : nan;
+        for (size_t q = 0; q < count; ++q) {
+            const double v = q ? ratio(q) : bv;
+            if (q < ncons) { if (v > cons_best) cons_best = v; }
+            else
+                for (int b = 0; b < SimilarityStarts::kSources; ++b)
+                    if ((kinds[q - ncons] >> b & 1) && (std::isnan(src[b]) || v > src[b])) src[b] = v;
+            if (v > bv) { bv = v; best = q; }
+        }
+        const int8_t* bs = &all[best * m];
+        sp.part_r.assign(bs, bs + R);
+        sp.part_d.assign(bs + R, bs + m);
+        sc.set_partition(sp.part_r, sp.part_d);
+        sc.set_kappa(0);
+        const double v0 = sc.score();
+        sc.set_kappa(1);
+        const double v = sc.score();
+        if (std::fabs(v - s1[best]) > std::max(1e-6, 1e-9 * std::fabs(v)) || std::fabs(v0 - s0[best]) > std::max(1e-6, 1e-9 * std::fabs(v0)))
+            throw std::logic_error("similarity ratio: the scorer gives " + std::to_string(v0) + ", " + std::to_string(v) + "; the batch " +
+                                   std::to_string(s0[best]) + ", " + std::to_string(s1[best]));
+        const bool replaced = best >= ncons;
+        if (replaced) ++sim_better_;
+        if (sim_log_) {
+            std::lock_guard<std::mutex> lk(log_mu_);
+            std::fprintf(sim_log_, "%d\t%d\t%.17g\t%.17g\t%d\t%d\t%zu\t%.3f\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\n", R, D, cons_best,
+                         bv, replaced ? 1 : 0, replaced ? kinds[best - ncons] : 0, count, since(t0), src[0], src[1], src[2], src[3],
+                         src[4]);
+        }
+        return;
+    }
+    sc.set_partition(sp.part_r, sp.part_d);
+    const double base = sc.score();
+    std::vector<int8_t> sides;
+    std::vector<int> kinds;
+    std::vector<double> scores;
+    sim_->candidates(sp, pool_, &sc.forest(), sides, kinds);
+    score_sides(sc, R, D, sides, scores);
+    int best = -1;
+    double src[SimilarityStarts::kSources];
+    for (double& x : src) x = std::nan("");
+    for (int q = 0; q < static_cast<int>(scores.size()); ++q) {
+        if (best < 0 || scores[q] > scores[best]) best = q;
+        for (int b = 0; b < SimilarityStarts::kSources; ++b)
+            if ((kinds[q] >> b & 1) && (std::isnan(src[b]) || scores[q] > src[b])) src[b] = scores[q];
+    }
+    const double tol = std::max(1e-6, 1e-9 * std::fabs(base));
+    const bool replaced = best >= 0 && scores[best] > base + tol;
+    if (replaced) {
+        const int8_t* s = &sides[static_cast<size_t>(best) * m];
+        sp.part_r.assign(s, s + R);
+        sp.part_d.assign(s + R, s + m);
+        sc.set_partition(sp.part_r, sp.part_d);
+        const double v = sc.score();
+        if (std::fabs(v - scores[best]) > std::max(1e-6, 1e-9 * std::fabs(v)))
+            throw std::logic_error("similarity start: the scorer gives " + std::to_string(v) + ", the batch " + std::to_string(scores[best]));
+        ++sim_better_;
+    }
+    if (sim_log_) {
+        std::lock_guard<std::mutex> lk(log_mu_);
+        std::fprintf(sim_log_, "%d\t%d\t%.17g\t%.17g\t%d\t%d\t%zu\t%.3f\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\n", R, D, base,
+                     replaced ? scores[best] : base, replaced ? 1 : 0, replaced ? kinds[best] : 0, kinds.size(), since(t0),
+                     src[0], src[1], src[2], src[3], src[4]);
     }
 }
 

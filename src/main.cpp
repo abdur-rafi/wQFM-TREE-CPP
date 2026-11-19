@@ -67,6 +67,20 @@
 //                 frequent in the gene trees first: every grouping of a polytomy with at most --cons-groupings K
 //                 neighbours (default 6, <= 16), and the gene-tree splits that refine a polytomy (at most
 //                 --cons-pool P, default 20000)
+//   --sim-starts LIST  experimental: more initial-bipartition candidates from how similar the units are in the gene
+//                 trees (mean internode distance, "dist", or 1 - the fraction of their quartets in which two taxa are
+//                 siblings, "quartet"; averaged over a unit's taxa with the Eq. 1 weights): every split of a
+//                 neighbour-joining tree ("nj-") and every cut along the first MDS axis ("mds-"). LIST: any of
+//                 nj-dist, nj-quartet, mds-dist, mds-quartet, or all (these four), and gene: the bipartitions of
+//                 the subproblem's gene trees (a dummy on the side with at least half its weight), the most
+//                 frequent first, at most --sim-gene-max X (default 2) times the number of units. The
+//                 best-scoring candidate replaces the consensus initial bipartition if it scores higher.
+//                 --sim-log FILE: one line per subproblem. --sim-ratio frac|z|tqmc (with --no-fm): choose among
+//                 the consensus edges (2+ units per side) and these candidates by F/T (= satisfied / (satisfied +
+//                 violated) for binary gene trees), (S - V)/sqrt(T), or TREE-QMC's (4S + 2V + 2D)/(2V + D)
+//                 instead of satisfied - violated
+//   --no-fm       experimental: no FM passes; the initial bipartition (2+ units per side) is the split
+//                 (with --init-exact U --exact-no-fm, subproblems of up to U units still take the best of all)
 //   --weight support|length|hybrid  weighted quartets (as weighted ASTRAL): by 1 - prod(1 - s) over the
 //                 supports s on the path between a quartet's anchors, by exp(-total pendant length), or
 //                 both; --support-scale MIN MAX rescales supports from [MIN, MAX] (default: 0..1, or
@@ -91,6 +105,7 @@
 #include "greedy.hpp"
 #include "newick.hpp"
 #include "qfm.hpp"
+#include "similarity.hpp"
 #include "trace.hpp"
 #include "wqfm.hpp"
 
@@ -155,6 +170,7 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
                          "                 [--init-kicks N] [--init-starts R] [--init-seed S] [--exact-log <file>] [--exact-no-fm]\n"
                          "                 [--cons-fm N] [--cons-dummy LO,HI] [--cons-dummy-max A] [--cons-collapse F]\n"
                          "                 [--cons-alternatives N] [--cons-groupings K] [--cons-pool P]\n"
+                         "                 [--sim-starts LIST] [--sim-gene-max X] [--sim-ratio R] [--sim-log <file>] [--no-fm]\n"
                          "       wqfm-tree --quartets -i <weighted quartets or gene trees> -o <output> [-t threads]\n"
                          "                 [--write-quartets <file>] [--quartet-beta B] [--qfm-jdk N] [--resolve-polytomies] [--quiet]\n");
     std::exit(2);
@@ -164,7 +180,9 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
 
 int main(int argc, char** argv) {
     std::string in_path, cons_path, out_path, order_path, trace_path, replay_path, cons_out_path, sublog_path;
-    std::string exact_log_path;
+    std::string exact_log_path, sim_log_path;
+    int sim_sources = 0;                         // --sim-starts
+    double sim_gene_max = 2;                     // --sim-gene-max
     SearchOptions opt;
     bool quiet = false, resolve = false;
     double support_max = -1;                     // --support-scale MAX; < 0: from the data
@@ -239,6 +257,22 @@ int main(int argc, char** argv) {
         else if (arg == "--cons-alternatives") opt.cons_alt.alternatives = std::atoi(value().c_str());
         else if (arg == "--cons-groupings") cons_groupings = std::atoi(value().c_str());
         else if (arg == "--cons-pool") cons_pool = std::atoi(value().c_str());
+        else if (arg == "--sim-starts") {
+            try {
+                sim_sources = SimilarityStarts::parse(value());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "error: %s\n", e.what());
+                return 2;
+            }
+        }
+        else if (arg == "--sim-log") sim_log_path = value();
+        else if (arg == "--sim-gene-max") sim_gene_max = std::atof(value().c_str());
+        else if (arg == "--sim-ratio") {
+            const std::string r = value();
+            opt.sim_ratio = r == "frac" ? 1 : r == "z" ? 2 : r == "tqmc" ? 3 : -1;
+            if (opt.sim_ratio < 0) { std::fprintf(stderr, "error: --sim-ratio frac, z or tqmc\n"); return 2; }
+        }
+        else if (arg == "--no-fm") opt.no_fm = true;
         else if (arg == "--quartets") quartet_mode = true;
         else if (arg == "--write-quartets") quartets_out_path = value();
         else if (arg == "--quartet-beta") qfm.beta = std::atof(value().c_str());
@@ -250,6 +284,14 @@ int main(int argc, char** argv) {
     if (quiet) opt.progress_secs = 0;
     if ((cons_dummy || cons_collapse > 0) && opt.cons_fm <= 0) {
         std::fprintf(stderr, "error: --cons-dummy and --cons-collapse need --cons-fm\n");
+        return 2;
+    }
+    if (!sim_log_path.empty() && !sim_sources) {
+        std::fprintf(stderr, "error: --sim-log needs --sim-starts\n");
+        return 2;
+    }
+    if (!(sim_gene_max > 0) || (sim_gene_max != 2 && !(sim_sources & SimilarityStarts::GENE))) {
+        std::fprintf(stderr, "error: --sim-gene-max needs a positive value and --sim-starts with gene\n");
         return 2;
     }
     if (opt.cons_alt.dummy_max < 0 || opt.cons_alt.dummy_max > 10 || cons_groupings > 16 || cons_collapse > 1) {
@@ -266,7 +308,7 @@ int main(int argc, char** argv) {
         if (quartet_mode) {
             if (!cons_path.empty() || !cons_out_path.empty() || !trace_path.empty() || !replay_path.empty() || !order_path.empty() ||
                 !sublog_path.empty() || opt.weighting || opt.init_exact || opt.init_local || opt.init_starts || opt.cons_fm ||
-                cons_collapse > 0 || cons_dummy)
+                cons_collapse > 0 || cons_dummy || sim_sources || opt.no_fm)
                 throw std::runtime_error("--quartets: -c, --write-consensus, --trace, --replay, --taxa-order, --subproblem-log and "
                                          "--weight apply to wQFM-TREE only");
             QuartetSet qs;
@@ -380,6 +422,13 @@ int main(int argc, char** argv) {
             log("resolved " + std::to_string(polytomies) + " polytomies arbitrarily (" + std::to_string(forest.nodes() - before) +
                 " nodes added, counting the split of three-child roots)");
         }
+        std::unique_ptr<SimilarityStarts> sim;
+        if (sim_sources) {                       // from the forest the search uses
+            log("computing the taxon similarity matrices (--sim-starts)");
+            sim = std::make_unique<SimilarityStarts>(forest, sim_sources, sim_gene_max);
+            opt.sim = sim.get();
+            log("similarity matrices done");
+        }
         cons.set_objective(opt.kappa, opt.power);
         cons.set_init_kappa(opt.init_kappa);
         if (opt.tqmc || opt.weak_alpha) cons.set_tqmc(opt.tqmc_alpha, forest.k, opt.tqmc_dscale, opt.tqmc);
@@ -410,6 +459,12 @@ int main(int argc, char** argv) {
             if (!exact_log) throw std::runtime_error("cannot write " + exact_log_path);
             opt.exact_log = exact_log.get();
         }
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> sim_log(nullptr, std::fclose);
+        if (!sim_log_path.empty()) {
+            sim_log.reset(std::fopen(sim_log_path.c_str(), "w"));
+            if (!sim_log) throw std::runtime_error("cannot write " + sim_log_path);
+            opt.sim_log = sim_log.get();
+        }
 
         log("searching with " + std::to_string(opt.threads) + " thread(s)");
         Search search(forest, cons, trace.get(), replay.get(), opt);
@@ -433,6 +488,9 @@ int main(int argc, char** argv) {
                                  "%ld with FM restarts (%ld improved), %ld with FM from more consensus candidates (%ld improved), of %ld\n",
                          st.exact, st.exact_better, st.local, st.local_better, st.starts, st.starts_better, st.cons, st.cons_better,
                          st.subproblems);
+        if (sim_sources)
+            std::fprintf(stderr, "similarity starts: %ld subproblems, %ld with a higher-scoring start than the consensus one\n",
+                         st.sim, st.sim_better);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

@@ -17,6 +17,8 @@
 
 namespace wqfm {
 
+class SimilarityStarts;
+
 // Unrooted species tree (or subtree with dummy-taxon leaves) as an adjacency list.
 struct SpeciesTree {
     std::vector<std::vector<int>> adj;
@@ -90,6 +92,18 @@ struct SearchOptions {
     bool exact_no_fm = false;
     int cons_fm = 0;
     ConsensusPartitioner::AltOptions cons_alt;
+    // Experimental (same objective condition): sim adds the candidates of SimilarityStarts to the consensus
+    // ones, and the best-scoring of them replaces the consensus initial bipartition if it scores higher. no_fm:
+    // no FM passes in any subproblem, and the initial bipartition needs 2+ units per side (exact_no_fm with
+    // init_exact still enumerates the small subproblems). sim_log: one line per subproblem.
+    const SimilarityStarts* sim = nullptr;
+    bool no_fm = false;
+    std::FILE* sim_log = nullptr;
+    // Experimental, with sim and no_fm: choose the split among the consensus candidates (2+ units per side) and
+    // the similarity ones by a ratio instead of satisfied - violated; first best wins (consensus edges first).
+    // 1 frac: F / T (= S / (S + V) for binary gene trees); 2 z: (2F - T) / sqrt(T); 3 tqmc: TREE-QMC's
+    // (4S + 2V + 2D) / (2V + D) (tqmc_objective, alpha < 0). F, T as in Scorer::set_kappa.
+    int sim_ratio = 0;
 };
 
 struct SearchStats {
@@ -99,6 +113,7 @@ struct SearchStats {
     long exact = 0, exact_better = 0, starts = 0, starts_better = 0;   // init_exact, init_starts: subproblems, improved
     long local = 0, local_better = 0;                                  // init_local
     long cons = 0, cons_better = 0;                                    // cons_fm
+    long sim = 0, sim_better = 0;                                      // sim: subproblems, start replaced
     double t_setup = 0, t_initial = 0, t_fm = 0;   // seconds summed over threads
     int threads = 1;
 };
@@ -127,6 +142,7 @@ private:
     bool fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp, double alpha);
     bool search_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes);
     void best_start(Subproblem& sp, IScorer& sc, size_t& passes);   // init_exact, init_starts
+    void sim_start(Subproblem& sp, IScorer& sc);                    // sim, no_fm
     std::unique_ptr<IScorer> acquire();
     void release(std::unique_ptr<IScorer> sc);
     void add_time(double& total, double secs);
@@ -170,6 +186,11 @@ private:
     int cons_fm_ = 0;
     ConsensusPartitioner::AltOptions cons_alt_;
     std::atomic<long> consfm_{0}, consfm_better_{0};
+    const SimilarityStarts* sim_ = nullptr;
+    bool no_fm_ = false;
+    int sim_ratio_ = 0;
+    std::FILE* sim_log_ = nullptr;
+    std::atomic<long> sim_n_{0}, sim_better_{0};
     double t_setup_ = 0, t_initial_ = 0, t_fm_ = 0;
 };
 
