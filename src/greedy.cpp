@@ -188,4 +188,105 @@ std::string greedy_consensus_newick(const Forest& f, const Taxa& taxa) {
     return out + ";";
 }
 
+struct SplitCounts::Impl {
+    const Forest& f;
+    std::vector<Key> key;
+    Key all{0, 0};
+    std::unordered_map<Key, SplitInfo, KeyHash> splits;
+    std::vector<Key> order;
+    explicit Impl(const Forest& forest) : f(forest) {}
+};
+
+// the same hashing as greedy_consensus_newick
+SplitCounts::SplitCounts(const Forest& f) : impl_(std::make_unique<Impl>(f)) {
+    const int n = f.n;
+    for (int g = 0; g < f.k; ++g)
+        for (int t = 0; t < n; ++t)
+            if (f.leaf(g, t) < 0) throw std::runtime_error("--cons-collapse needs complete gene trees");
+    Impl& m = *impl_;
+    m.key.resize(n);
+    uint64_t seed = 0x5eed;
+    for (int t = 0; t < n; ++t) {
+        m.key[t] = {splitmix(seed), splitmix(seed)};
+        m.all.a ^= m.key[t].a;
+        m.all.b ^= m.key[t].b;
+    }
+    std::vector<Key> h;
+    std::vector<int> size;
+    std::vector<char> has0;
+    for (int g = 0; g < f.k; ++g) {
+        const int off = f.tree_off[g], cnt = f.tree_off[g + 1] - off, root = off + cnt - 1;
+        h.assign(cnt, Key{0, 0});
+        size.assign(cnt, 0);
+        has0.assign(cnt, 0);
+        for (int v = off; v <= root; ++v) {
+            const int lv = v - off;
+            if (f.taxon[v] >= 0) {
+                h[lv] = m.key[f.taxon[v]];
+                size[lv] = 1;
+                has0[lv] = f.taxon[v] == 0;
+                continue;
+            }
+            for (int e = f.child_off[v]; e < f.child_off[v + 1]; ++e) {
+                const int c = f.children[e] - off;
+                h[lv].a ^= h[c].a;
+                h[lv].b ^= h[c].b;
+                size[lv] += size[c];
+                has0[lv] |= has0[c];
+            }
+        }
+        const bool root2 = f.child_off[root + 1] - f.child_off[root] == 2;
+        for (int v = off; v < root; ++v) {
+            const int lv = v - off;
+            if (root2 && f.parent[v] == root && f.children[f.child_off[root] + 1] == v) continue;
+            if (size[lv] < 2 || size[lv] > n - 2) continue;
+            const bool flip = has0[lv];
+            const Key k = flip ? Key{m.all.a ^ h[lv].a, m.all.b ^ h[lv].b} : h[lv];
+            auto [it, inserted] = m.splits.try_emplace(k);
+            if (inserted) {
+                it->second = SplitInfo{0, g, v, flip, static_cast<int>(m.order.size())};
+                m.order.push_back(k);
+            }
+            ++it->second.count;
+        }
+    }
+}
+
+SplitCounts::~SplitCounts() = default;
+
+int SplitCounts::trees() const { return impl_->f.k; }
+
+int SplitCounts::count(const std::vector<char>& in) const {
+    const Impl& m = *impl_;
+    Key k{0, 0};
+    for (int t = 0; t < m.f.n; ++t)
+        if (in[t]) { k.a ^= m.key[t].a; k.b ^= m.key[t].b; }
+    if (in[0]) k = Key{m.all.a ^ k.a, m.all.b ^ k.b};
+    auto it = m.splits.find(k);
+    return it == m.splits.end() ? 0 : it->second.count;
+}
+
+void SplitCounts::for_each(const std::function<bool(const std::vector<char>&, int)>& fn) const {
+    const Impl& m = *impl_;
+    const Forest& f = m.f;
+    std::vector<const SplitInfo*> ranked;
+    ranked.reserve(m.order.size());
+    for (const Key& k : m.order) ranked.push_back(&m.splits.at(k));
+    std::stable_sort(ranked.begin(), ranked.end(), [](const SplitInfo* x, const SplitInfo* y) { return x->count > y->count; });
+    std::vector<char> in(f.n);
+    std::vector<int> stack;
+    for (const SplitInfo* sp : ranked) {
+        std::fill(in.begin(), in.end(), 0);
+        stack.assign(1, sp->node);
+        while (!stack.empty()) {
+            const int v = stack.back();
+            stack.pop_back();
+            if (f.taxon[v] >= 0) in[f.taxon[v]] = 1;
+            else for (int e = f.child_off[v]; e < f.child_off[v + 1]; ++e) stack.push_back(f.children[e]);
+        }
+        if (sp->flip) for (char& x : in) x = !x;
+        if (!fn(in, sp->count)) return;
+    }
+}
+
 }  // namespace wqfm

@@ -6,8 +6,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
+#include "greedy.hpp"
 #include "trace.hpp"
 
 namespace wqfm {
@@ -84,7 +86,7 @@ void ConsensusPartitioner::balance_root() {
 }
 
 void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& scorer, const DummyPool& pool,
-                                Trace* trace, const Replay* replay, double alpha) const {
+                                Trace* trace, const Replay* replay, double alpha, std::vector<int8_t>* candidates) const {
     const bool tqmc = tqmc_ || !std::isnan(alpha);
     if (std::isnan(alpha)) alpha = tqmc_alpha_;
     const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size());
@@ -176,6 +178,10 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
             cands.emplace_back(c, it->second);
         }
     }
+    if (candidates) {
+        *candidates = batch.sides;
+        return;
+    }
     std::vector<double> score;
     if (tqmc) {                              // 2F (kappa 0) and 2F - T (kappa 1), the unit counts from the sides
         std::vector<double> s1;
@@ -245,6 +251,243 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
     sp.part_r = best_r;
     sp.part_d = best_d;
     if (trace) trace->line("R " + part_bits(sp.part_r, sp.part_d));
+}
+
+ConsensusPartitioner::Extension ConsensusPartitioner::extend(const SplitCounts& counts, double collapse, int groupings, int pool_max) {
+    Extension ex;
+    const int N = static_cast<int>(childs_.size()), k = counts.trees();
+    std::vector<int> size(N, 0), leaf(n_, -1);
+    std::vector<std::vector<char>> in(N);          // the taxa below each node
+    for (int v : topo_) {
+        in[v].assign(n_, 0);
+        if (childs_[v].empty()) {
+            in[v][taxon_[v]] = 1;
+            size[v] = 1;
+            leaf[taxon_[v]] = v;
+            continue;
+        }
+        for (int c : childs_[v]) {
+            for (int t = 0; t < n_; ++t) in[v][t] |= in[c][t];
+            size[v] += size[c];
+        }
+    }
+    auto norm = [&](const std::vector<char>& x) {   // the side without taxon 0
+        std::string s(n_, '0');
+        for (int t = 0; t < n_; ++t) s[t] = static_cast<char>('0' + ((x[t] != 0) != (x[0] != 0)));
+        return s;
+    };
+
+    // kept: leaves, the root and the splits in at least `collapse` of the gene trees
+    std::vector<char> kept(N, 0);
+    std::unordered_map<std::string, char> in_tree;   // the consensus splits: kept or not
+    for (int v = 0; v < N; ++v) {
+        if (childs_[v].empty() || v == root_) { kept[v] = 1; continue; }
+        if (size[v] < 2 || size[v] > n_ - 2) continue;   // trivial (next to the root)
+        auto [it, fresh] = in_tree.try_emplace(norm(in[v]), 0);   // the root's two branches are one split
+        if (fresh) {
+            ++ex.splits;
+            it->second = counts.count(in[v]) >= collapse * k;
+            ex.kept += it->second;
+        }
+        kept[v] = it->second;
+    }
+    // the tree of the kept nodes
+    std::vector<int> cpar(N, -1);
+    std::vector<std::vector<int>> ckids(N);
+    for (auto it = topo_.rbegin(); it != topo_.rend(); ++it) {   // parents first
+        const int v = *it;
+        if (v == root_) continue;
+        const int p = parent_[v];
+        cpar[v] = kept[p] ? p : cpar[p];
+        if (kept[v]) ckids[cpar[v]].push_back(v);
+    }
+
+    std::vector<std::pair<int, std::vector<char>>> list;   // (gene trees, taxa of one side)
+    std::unordered_set<std::string> seen;
+    std::vector<char> x(n_);
+    for (int u = 0; u < N; ++u) {
+        if (!kept[u] || childs_[u].empty()) continue;
+        const int c = static_cast<int>(ckids[u].size()), degree = c + (u == root_ ? 0 : 1);
+        if (degree < 4) continue;
+        ++ex.polytomies;
+        ex.max_degree = std::max(ex.max_degree, degree);
+        if (degree > groupings) continue;
+        // every union of 2+ children whose complement holds 2+ neighbours (the parent side counts as one)
+        for (uint32_t mask = 1; mask + 1 < (1u << c); ++mask) {
+            const int s = __builtin_popcount(mask);
+            if (s < 2 || degree - s < 2) continue;
+            std::fill(x.begin(), x.end(), 0);
+            for (int b = 0; b < c; ++b)
+                if (mask >> b & 1) for (int t = 0; t < n_; ++t) x[t] |= in[ckids[u][b]][t];
+            const std::string key = norm(x);
+            if (in_tree.count(key) || !seen.insert(key).second) continue;
+            ++ex.groupings;
+            list.emplace_back(counts.count(x), x);
+        }
+    }
+
+    // gene-tree splits in which one side is a union of 2+ children of one kept node (with the root placed as here)
+    std::vector<int> cnt(N);
+    auto refines = [&](const std::vector<char>& y) {
+        for (int flip = 0; flip < 2; ++flip) {
+            int s = 0, any = -1;
+            for (int t = 0; t < n_; ++t) if ((y[t] != 0) != (flip == 1)) { ++s; any = t; }
+            for (int v : topo_) {
+                if (childs_[v].empty()) { cnt[v] = ((y[taxon_[v]] != 0) != (flip == 1)) ? 1 : 0; continue; }
+                cnt[v] = 0;
+                for (int c : childs_[v]) cnt[v] += cnt[c];
+            }
+            int u = leaf[any];
+            while (cnt[u] < s) u = cpar[u];
+            bool ok = true;
+            int full = 0;
+            for (int c : ckids[u]) {
+                if (cnt[c] == size[c]) ++full;
+                else if (cnt[c] != 0) { ok = false; break; }
+            }
+            if (ok && full >= 2) return true;
+        }
+        return false;
+    };
+    counts.for_each([&](const std::vector<char>& y, int count) {
+        if (ex.alternatives >= pool_max) return false;
+        const std::string key = norm(y);
+        if (in_tree.count(key) || seen.count(key) || !refines(y)) return true;
+        seen.insert(key);
+        list.emplace_back(count, y);
+        ++ex.alternatives;
+        return true;
+    });
+    std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    alts_.clear();
+    for (auto& [c, y] : list) alts_.push_back(std::move(y));
+    return ex;
+}
+
+void ConsensusPartitioner::alternatives(const Subproblem& sp, IScorer& scorer, const DummyPool& pool, const AltOptions& opt,
+                                        std::vector<int8_t>& sides, std::vector<double>& scores, std::vector<int>& kinds) const {
+    const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size()), m = R + D;
+    std::vector<double> weight(n_, 0.0), total(D, 0.0);
+    std::vector<int> real_index(n_, -1), in_dummy(n_, -1);
+    for (int i = 0; i < R; ++i) { weight[sp.reals[i]] = 1; real_index[sp.reals[i]] = i; }
+    for (int j = 0; j < D; ++j) {
+        pool.coeffs(sp.dummies[j], 1.0, weight);
+        for (int y : pool[sp.dummies[j]].flat) { weight[y] = 1 / weight[y]; in_dummy[y] = j; total[j] += weight[y]; }
+    }
+
+    ScoreBatch batch;
+    std::vector<int8_t> cur_r, cur_d;
+    bool fresh = true;
+    const SubForest& sf = scorer.forest();
+    const int max_real_moves = std::max(1, sf.k ? sf.nodes() / sf.k / 8 : 1);
+    std::unordered_set<std::string> seen;           // a bipartition with unit 0 on side 0
+    kinds.clear();
+    auto add = [&](const std::vector<int8_t>& pr, const std::vector<int8_t>& pd, int kind) {
+        int a = 0;
+        for (int8_t s : pr) a += s;
+        for (int8_t s : pd) a += s;
+        if (a < 1 || a > m - 1) return false;
+        const int8_t f0 = R ? pr[0] : pd[0];
+        std::string key(m, '0');
+        for (int i = 0; i < R; ++i) key[i] = static_cast<char>('0' + (pr[i] ^ f0));
+        for (int j = 0; j < D; ++j) key[R + j] = static_cast<char>('0' + (pd[j] ^ f0));
+        if (!seen.insert(key).second) return false;
+        int diff_r = 0, diff_d = 0;
+        if (!fresh) {
+            for (int i = 0; i < R; ++i) diff_r += pr[i] != cur_r[i];
+            for (int j = 0; j < D; ++j) diff_d += pd[j] != cur_d[j];
+        }
+        const bool reset = fresh || diff_d > 0 || diff_r > max_real_moves;
+        batch.reset.push_back(reset);
+        if (!reset)
+            for (int i = 0; i < R; ++i) if (pr[i] != cur_r[i]) batch.moved.push_back(i);
+        batch.off.push_back(static_cast<int>(batch.moved.size()));
+        batch.sides.insert(batch.sides.end(), pr.begin(), pr.end());
+        batch.sides.insert(batch.sides.end(), pd.begin(), pd.end());
+        cur_r = pr;
+        cur_d = pd;
+        fresh = false;
+        kinds.push_back(kind);
+        return true;
+    };
+    // w: each dummy's weight on side 1; the dummy goes there with at least half of it (as make()), and the
+    // ambiguous ones (lo <= share <= hi) to either side
+    std::vector<int8_t> pd(D), vd(D);
+    std::vector<int> amb;
+    auto add_variants = [&](const std::vector<int8_t>& pr, const std::vector<double>& w, int kind) {
+        amb.clear();
+        for (int j = 0; j < D; ++j) {
+            pd[j] = w[j] >= .5 ? 1 : 0;
+            const double share = total[j] > 0 ? w[j] / total[j] : 0;
+            if (share >= opt.lo && share <= opt.hi) amb.push_back(j);
+        }
+        std::stable_sort(amb.begin(), amb.end(), [&](int a, int b) {
+            return std::fabs(w[a] / total[a] - .5) < std::fabs(w[b] / total[b] - .5);
+        });
+        if (static_cast<int>(amb.size()) > opt.dummy_max) amb.resize(opt.dummy_max);
+        bool any = false;
+        for (uint32_t mask = 0; mask < (1u << amb.size()); ++mask) {
+            vd = pd;
+            for (size_t b = 0; b < amb.size(); ++b) if (mask >> b & 1) vd[amb[b]] ^= 1;
+            any |= add(pr, vd, kind + (mask ? 2 : 0));
+        }
+        return any;
+    };
+
+    // the consensus edges, as make() with allow_singleton
+    const int N = static_cast<int>(childs_.size());
+    std::vector<int> real_cnt(N, 0), stack;
+    std::vector<double> dw(static_cast<size_t>(N) * D, 0.0), w(D);
+    std::vector<int8_t> pr(R);
+    for (int v : topo_) {
+        double* dv = &dw[static_cast<size_t>(v) * D];
+        if (childs_[v].empty()) {
+            const int t = taxon_[v];
+            if (real_index[t] >= 0) real_cnt[v] = 1;
+            else if (weight[t] != 0) dv[in_dummy[t]] = weight[t];
+            continue;
+        }
+        for (int c : childs_[v]) {
+            const double* dc = &dw[static_cast<size_t>(c) * D];
+            int pa = real_cnt[c], pb = R - pa;
+            for (int j = 0; j < D; ++j) {
+                dv[j] += dc[j];
+                if (dc[j] >= .5) ++pa; else ++pb;
+            }
+            real_cnt[v] += real_cnt[c];
+            if (pa < 1 || pb < 1) continue;
+            std::fill(pr.begin(), pr.end(), 0);
+            stack.assign(1, c);
+            while (!stack.empty()) {
+                const int u = stack.back();
+                stack.pop_back();
+                if (childs_[u].empty()) { if (real_index[taxon_[u]] >= 0) pr[real_index[taxon_[u]]] = 1; }
+                else stack.insert(stack.end(), childs_[u].begin(), childs_[u].end());
+            }
+            for (int j = 0; j < D; ++j) w[j] = dc[j];
+            add_variants(pr, w, 0);
+        }
+    }
+    // the extension's alternatives, the most frequent first
+    int added = 0;
+    for (const auto& x : alts_) {
+        if (added >= opt.alternatives) break;
+        int pa = 0;
+        for (int i = 0; i < R; ++i) {
+            pr[i] = x[sp.reals[i]] ? 1 : 0;
+            pa += pr[i];
+        }
+        for (int j = 0; j < D; ++j) {
+            w[j] = 0;
+            for (int y : pool[sp.dummies[j]].flat) if (x[y]) w[j] += weight[y];
+            pa += w[j] >= .5;
+        }
+        if (pa < 1 || pa > m - 1) continue;
+        if (add_variants(pr, w, 1)) ++added;
+    }
+    sides = batch.sides;
+    scores.clear();
+    if (batch.size()) scorer.scores(batch, scores);
 }
 
 }  // namespace wqfm

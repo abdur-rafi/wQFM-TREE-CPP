@@ -535,9 +535,8 @@ QuartetSet read_quartets(const std::string& path) {
     return qs;
 }
 
-EmbeddedQuartets embedded_quartets(const Forest& f, const Taxa& taxa, int threads) {
-    const int n = taxa.size();
-    if (n < 4) throw std::runtime_error("quartet mode needs at least four taxa");
+std::vector<uint32_t> quartet_counts(const Forest& f, int n, int threads, long* unresolved_out) {
+    if (n < 4) throw std::runtime_error("quartet counting needs at least four taxa");
     std::vector<uint64_t> c3(n + 1), c4(n + 1);   // C(x, 3), C(x, 4)
     for (uint64_t x = 0; x <= static_cast<uint64_t>(n); ++x) {
         c3[x] = x < 3 ? 0 : x * (x - 1) * (x - 2) / 6;
@@ -620,9 +619,15 @@ EmbeddedQuartets embedded_quartets(const Forest& f, const Taxa& taxa, int thread
     work(0);
     for (auto& t : pool) t.join();
     for (auto& e : err) if (e) std::rethrow_exception(e);
+    if (unresolved_out) *unresolved_out = unresolved;
+    return cnt;
+}
 
+EmbeddedQuartets embedded_quartets(const Forest& f, const Taxa& taxa, int threads) {
+    const int n = taxa.size();
+    if (n < 4) throw std::runtime_error("quartet mode needs at least four taxa");
     EmbeddedQuartets out;
-    out.unresolved = unresolved;
+    std::vector<uint32_t> cnt = quartet_counts(f, n, threads, &out.unresolved);
     const auto& name = taxa.label;
     uint64_t r = 0;
     for (int d = 3; d < n; ++d)                  // co-lexicographic order: rank = C(d,4) + C(c,3) + C(b,2) + a

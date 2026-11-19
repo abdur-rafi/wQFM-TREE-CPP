@@ -42,6 +42,9 @@ struct EmbeddedQuartets {
     long unresolved = 0;                     // quartets of gene trees left out as unresolved
 };
 EmbeddedQuartets embedded_quartets(const Forest& genes, const Taxa& taxa, int threads);
+// The same counts, dense: for taxa a < b < c < d (ids of the forest, n taxa) at rank C(d,4) + C(c,3) + C(b,2) + a,
+// three counters: the gene trees showing ab|cd, ac|bd and ad|bc. unresolved: quartets that gene trees leave unresolved.
+std::vector<uint32_t> quartet_counts(const Forest& genes, int n, int threads, long* unresolved = nullptr);
 void write_quartets(const std::string& path, const EmbeddedQuartets& e, const Taxa& taxa);
 QuartetSet quartet_set(const EmbeddedQuartets& e, const Taxa& taxa);
 

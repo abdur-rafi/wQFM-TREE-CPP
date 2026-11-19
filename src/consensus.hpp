@@ -9,6 +9,7 @@
 
 namespace wqfm {
 
+class SplitCounts;
 class Trace;
 struct Replay;
 
@@ -32,12 +33,36 @@ public:
     }
 
     // sets sp.part_r and sp.part_d; `scorer` must be set up for sp. alpha: compare by tqmc_objective with this
-    // alpha (NaN: as set_tqmc says)
+    // alpha (NaN: as set_tqmc says). candidates: if given, only collect the distinct candidate bipartitions
+    // (sides of the real then the dummy units, one after another) without scoring them; sp is left as it is
     void make(Subproblem& sp, bool allow_singleton, IScorer& scorer, const DummyPool& pool,
-              Trace* trace, const Replay* replay, double alpha = std::numeric_limits<double>::quiet_NaN()) const;
+              Trace* trace, const Replay* replay, double alpha = std::numeric_limits<double>::quiet_NaN(),
+              std::vector<int8_t>* candidates = nullptr) const;
+
+    // Experimental (--cons-*): more candidate bipartitions from the consensus tree.
+    //
+    // extend() treats the consensus splits found in fewer than `collapse` of the gene trees as unresolved
+    // (a greedy consensus resolves polytomies with weakly supported splits, picking one of several
+    // conflicting ones) and collects alternatives to them, the most frequent in the gene trees first: every
+    // grouping of a polytomy with at most `groupings` neighbours (2+ of them on each side), and the gene-tree
+    // splits that refine a polytomy (compatible with the kept splits) but are not in the consensus tree, at
+    // most `pool` of these.
+    struct Extension { int kept = 0, splits = 0, polytomies = 0, max_degree = 0, groupings = 0, alternatives = 0; };
+    Extension extend(const SplitCounts& counts, double collapse, int groupings, int pool);
+
+    // alternatives(): the candidates of sp, all distinct (a bipartition and its sides swapped count once):
+    // first the consensus edges as make() takes them (allow_singleton), then up to `alternatives` that the
+    // extension's list adds; a candidate places a dummy on the side with at least half its weight, and one
+    // variant per combination of the up to dummy_max ambiguous dummies (in [lo, hi] of their weight on
+    // side 1; the closest to half first) on the other side. Returns sides (R + D per candidate), their
+    // scores (the scorer's objective) and kinds (0 a consensus edge, 1 an alternative; +2 with dummies moved).
+    struct AltOptions { double lo = 1, hi = 0; int dummy_max = 4, alternatives = 100; };
+    void alternatives(const Subproblem& sp, IScorer& scorer, const DummyPool& pool, const AltOptions& opt,
+                      std::vector<int8_t>& sides, std::vector<double>& scores, std::vector<int>& kinds) const;
 
 private:
     void balance_root();
+    std::vector<std::vector<char>> alts_;   // extend(): the alternatives' taxa (one side), the most frequent first
 
     std::vector<std::vector<int>> childs_;
     std::vector<int> parent_, taxon_, topo_;

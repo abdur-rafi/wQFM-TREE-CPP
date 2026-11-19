@@ -64,12 +64,41 @@ struct SearchOptions {
     // weighted quartets (WScorer): 0 off, 1 support, 2 length, 3 both; supports rescaled from [smin, smax]
     int weighting = 0;
     double support_min = 0, support_max = 1;
+    // Experimental, the limit of the initial bipartition (default objective only). After the usual initial
+    // bipartition and FM, a subproblem of m units looks for a higher-scoring bipartition, which replaces FM's
+    // result only if it scores higher (Search::best_start):
+    //   m <= init_exact (<= 31): every bipartition with 2+ units per side, scored from the subproblem's quartet
+    //     table (UnitQuartets, from quartet_counts);
+    //   m <= init_local (<= 96): local search on that table (UnitQuartets::local_best) from FM's result, every
+    //     consensus candidate, the init_small best splits with a two- or three-unit side, init_randoms random
+    //     bipartitions and init_kicks perturbations of the best so far; m <= init_verify (<= 31) also enumerates
+    //     every bipartition, for the log only (how often the local search finds the best);
+    //   larger: init_starts runs of the usual FM on the gene trees, each from the best so far with a few random
+    //     units moved.
+    // Random choices are seeded by init_seed and the subproblem's taxa. Every replacement is checked against the
+    // scorer. exact_log: one line per such subproblem.
+    int init_exact = 0, init_local = 0, init_verify = 0, init_starts = 0;
+    int init_kicks = 300, init_randoms = 30, init_small = 20;
+    uint64_t init_seed = 1;
+    const std::vector<uint32_t>* quartet_counts = nullptr;
+    std::FILE* exact_log = nullptr;
+    // Experimental, more consensus starts instead (same objective condition): exact_no_fm, with init_exact,
+    // takes the best of all bipartitions of a subproblem of up to init_exact units without running FM (ties:
+    // the initial bipartition when it is one of the best). cons_fm > 0: in larger subproblems FM also runs
+    // from the cons_fm - 1 best-scoring other candidates of ConsensusPartitioner::alternatives (cons_alt), and
+    // the best result replaces FM's if it scores higher.
+    bool exact_no_fm = false;
+    int cons_fm = 0;
+    ConsensusPartitioner::AltOptions cons_alt;
 };
 
 struct SearchStats {
     long subproblems = 0, passes = 0, moves = 0;
     long tqmc_unresolved = 0;   // tqmc_search, weak_alpha: subproblems where no alpha gave a positive cut
     long weak = 0;              // fm_skip_weak, weak_alpha: weak subproblems
+    long exact = 0, exact_better = 0, starts = 0, starts_better = 0;   // init_exact, init_starts: subproblems, improved
+    long local = 0, local_better = 0;                                  // init_local
+    long cons = 0, cons_better = 0;                                    // cons_fm
     double t_setup = 0, t_initial = 0, t_fm = 0;   // seconds summed over threads
     int threads = 1;
 };
@@ -97,6 +126,7 @@ private:
     SpeciesTree recurse(Subproblem& sp, std::unique_ptr<IScorer> sc);
     bool fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp, double alpha);
     bool search_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes);
+    void best_start(Subproblem& sp, IScorer& sc, size_t& passes);   // init_exact, init_starts
     std::unique_ptr<IScorer> acquire();
     void release(std::unique_ptr<IScorer> sc);
     void add_time(double& total, double secs);
@@ -130,6 +160,16 @@ private:
     double objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd, double alpha);
     double objective_value(IScorer& sc, double alpha);
     std::atomic<long> subproblems_{0}, passes_{0}, moves_{0}, tqmc_unresolved_{0}, weak_{0};
+    int init_exact_ = 0, init_local_ = 0, init_verify_ = 0, init_starts_ = 0;
+    int init_kicks_ = 300, init_randoms_ = 30, init_small_ = 20;
+    uint64_t init_seed_ = 1;
+    const std::vector<uint32_t>* qcounts_ = nullptr;
+    std::FILE* exact_log_ = nullptr;
+    std::atomic<long> exact_{0}, exact_better_{0}, starts_{0}, starts_better_{0}, local_{0}, local_better_{0};
+    bool exact_no_fm_ = false;
+    int cons_fm_ = 0;
+    ConsensusPartitioner::AltOptions cons_alt_;
+    std::atomic<long> consfm_{0}, consfm_better_{0};
     double t_setup_ = 0, t_initial_ = 0, t_fm_ = 0;
 };
 

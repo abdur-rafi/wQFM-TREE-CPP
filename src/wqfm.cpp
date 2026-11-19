@@ -1,11 +1,13 @@
 #include "wqfm.hpp"
 
 #include "wscorer.hpp"
+#include "exact.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
 
 namespace wqfm {
@@ -99,6 +101,30 @@ Search::Search(const Forest& f, const ConsensusPartitioner& cons, Trace* trace, 
       fm_skip_weak_(opt.fm_skip_weak), weak_alpha_(opt.weak_alpha), weighting_(opt.weighting), smin_(opt.support_min), smax_(opt.support_max) {
     if ((tqmc_search_ || weak_alpha_) && (trace || replay)) throw std::runtime_error("the search over alpha cannot be traced or replayed");
     if (sublog_) std::fprintf(sublog_, "# reals\tdummies\tinitial_score\tfinal_score\tfm_passes\tchanged\tinitial_T\tfinal_T\n");
+    init_exact_ = opt.init_exact;
+    init_local_ = opt.init_local;
+    init_verify_ = opt.init_verify;
+    init_starts_ = opt.init_starts;
+    init_kicks_ = opt.init_kicks;
+    init_randoms_ = opt.init_randoms;
+    init_small_ = opt.init_small;
+    init_seed_ = opt.init_seed;
+    qcounts_ = opt.quartet_counts;
+    exact_log_ = opt.exact_log;
+    exact_no_fm_ = opt.exact_no_fm;
+    cons_fm_ = opt.cons_fm;
+    cons_alt_ = opt.cons_alt;
+    if (exact_no_fm_ && init_exact_ <= 0) throw std::runtime_error("--exact-no-fm needs --init-exact");
+    if (init_exact_ > 0 || init_local_ > 0 || init_starts_ > 0 || cons_fm_ > 0) {
+        if (opt.weighting || opt.kappa != 1 || opt.power != 0 || opt.dummy_gamma != 0 || opt.tqmc || opt.fm_skip_weak || opt.weak_alpha)
+            throw std::runtime_error("--init-exact, --init-starts and --cons-fm need the default objective (unweighted, no experimental objective)");
+        if (trace || replay) throw std::runtime_error("--init-exact, --init-starts and --cons-fm cannot be traced or replayed");
+        if (init_exact_ > 31 || init_verify_ > 31) throw std::runtime_error("--init-exact, --init-verify: at most 31 units");
+        if (init_local_ > 96) throw std::runtime_error("--init-local: at most 96 units");
+        if ((init_exact_ > 0 || init_local_ > 0) && !qcounts_) throw std::logic_error("--init-exact/--init-local need the quartet counts");
+        if (exact_log_)
+            std::fprintf(exact_log_, "# reals\tdummies\tmethod\tfm_score\tbest_score\treplaced\tseconds\tbest_from\tverified_best\tcandidates\n");
+    }
     next_report_ns_ = static_cast<long long>(opt.progress_secs * 1e9);
     if (opt.threads > 1) threads_ = std::make_unique<ThreadPool>(opt.threads);
     tasks_ = opt.threads > 1 && !trace && !replay;
@@ -113,6 +139,14 @@ SearchStats Search::stats() const {
     st.moves = moves_;
     st.tqmc_unresolved = tqmc_unresolved_;
     st.weak = weak_;
+    st.exact = exact_;
+    st.exact_better = exact_better_;
+    st.starts = starts_;
+    st.starts_better = starts_better_;
+    st.local = local_;
+    st.local_better = local_better_;
+    st.cons = consfm_;
+    st.cons_better = consfm_better_;
     st.t_setup = t_setup_;
     st.t_initial = t_initial_;
     st.t_fm = t_fm_;
@@ -276,7 +310,7 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
         const int a = side0_units(*sc), n = sc->reals() + sc->dummies();
         return a > 1 && n - a > 1 && objective_value(*sc, fm_alpha_) <= 0;
     };
-    bool skip = false;
+    bool skip = exact_no_fm_ && static_cast<int>(sp.size()) <= init_exact_;   // the best of all bipartitions instead
     if (fm_skip_weak_) {
         const int a = side0_units(*sc), n = sc->reals() + sc->dummies();
         if (a == 1 || n - a == 1) {            // a one-unit side scores 0: every candidate with 2+ units per side scored <= 0
@@ -308,6 +342,7 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
             sc->set_partition(r, d);
         }
     }
+    if (init_exact_ > 0 || init_local_ > 0 || init_starts_ > 0 || cons_fm_ > 0) best_start(sp, *sc, pass);
     add_time(t_fm_, since(t0));
     for (size_t i = 0; i < sp.reals.size(); ++i) sp.part_r[i] = static_cast<int8_t>(sc->part_real(static_cast<int>(i)));
     for (size_t j = 0; j < sp.dummies.size(); ++j) sp.part_d[j] = static_cast<int8_t>(sc->part_dummy(static_cast<int>(j)));
@@ -395,6 +430,171 @@ bool Search::search_alpha(Subproblem& sp, IScorer& sc, double lower, double uppe
     if (found) sc.set_partition(keep_r, keep_d);
     sc.set_kappa(power_ == 0 && !tqmc_ ? kappa_ : 1.0);   // as acquire() left it
     return found;
+}
+
+// init_exact / init_local / init_starts (SearchOptions): replace FM's bipartition by a higher-scoring one if one
+// is found. Starting FM there instead would end there, so this measures how far changing only the initial
+// bipartition can go (with ties resolved towards the default). exact_no_fm: FM did not run, so up to init_exact
+// units the best of all bipartitions replaces the initial one (unless that is one of the best). cons_fm: FM from
+// more consensus candidates in larger subproblems (method C).
+void Search::best_start(Subproblem& sp, IScorer& sc, size_t& passes) {
+    const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size()), m = R + D;
+    const auto t0 = Clock::now();
+    std::vector<int8_t> cur_r(R), cur_d(D);
+    for (int i = 0; i < R; ++i) cur_r[i] = static_cast<int8_t>(sc.part_real(i));
+    for (int j = 0; j < D; ++j) cur_d[j] = static_cast<int8_t>(sc.part_dummy(j));
+    const double fm = sc.score();
+    const double tol = std::max(1e-6, 1e-9 * std::fabs(fm));
+    double best = fm, verified = std::nan("");
+    int from = -1, ncand = -1;
+    bool replaced = false;
+    std::vector<int8_t> best_r = cur_r, best_d = cur_d;
+
+    uint64_t h = 1469598103934665603ull ^ init_seed_;   // FNV-1a over the subproblem's taxa, unit by unit
+    auto mix = [&](uint64_t x) { h ^= x; h *= 1099511628211ull; };
+    for (int t : sp.reals) mix(static_cast<uint64_t>(t));
+    for (int id : sp.dummies) { mix(~0ull); for (int t : pool_[id].flat) mix(static_cast<uint64_t>(t)); }
+
+    char method;
+    if (m <= init_exact_ || m <= init_local_) {
+        // X: no FM ran (exact_no_fm), cur is the initial bipartition; a one-unit side is always replaced
+        method = m <= init_exact_ ? (exact_no_fm_ ? 'X' : 'E') : 'L';
+        ++(method == 'L' ? local_ : exact_);
+        int cnt[2] = {0, 0};
+        for (int8_t x : cur_r) ++cnt[x];
+        for (int8_t x : cur_d) ++cnt[x];
+        const bool force = method == 'X' && (cnt[0] < 2 || cnt[1] < 2);
+        std::vector<int> unit(F_.n, -1);
+        std::vector<double> weight(F_.n, 0.0), coeff(F_.n, 0.0);
+        for (int i = 0; i < R; ++i) { unit[sp.reals[i]] = i; weight[sp.reals[i]] = 1.0; }
+        for (int j = 0; j < D; ++j) {
+            pool_.coeffs(sp.dummies[j], 1.0, coeff);
+            for (int t : pool_[sp.dummies[j]].flat) { unit[t] = R + j; weight[t] = 1.0 / coeff[t]; }
+        }
+        for (int t = 0; t < F_.n; ++t) if (unit[t] < 0) throw std::logic_error("--init-exact: a taxon in no unit");
+        const UnitQuartets uq(*qcounts_, F_.n, unit, weight, m);
+        std::vector<int8_t> side(m);
+        for (int i = 0; i < R; ++i) side[i] = cur_r[i];
+        for (int j = 0; j < D; ++j) side[R + j] = cur_d[j];
+        const double check = uq.score(side);
+        if (std::fabs(check - fm) > std::max(1e-6, 1e-9 * std::fabs(fm)))
+            throw std::logic_error("--init-exact: quartet-table score " + std::to_string(check) + " != scorer " + std::to_string(fm));
+        double b;
+        if (method != 'L') {
+            b = uq.best(side, threads_.get());
+        } else {
+            std::vector<std::vector<int8_t>> starts{side};
+            std::vector<int8_t> cands;
+            Subproblem copy = sp;
+            cons_.make(copy, true, sc, pool_, nullptr, nullptr, std::nan(""), &cands);
+            for (size_t o = 0; o + m <= cands.size(); o += m) starts.emplace_back(cands.begin() + o, cands.begin() + o + m);
+            UnitQuartets::LocalOptions lo;
+            lo.kicks = init_kicks_;
+            lo.randoms = init_randoms_;
+            lo.small = init_small_;
+            lo.seed = h;
+            b = uq.local_best(side, starts, lo, &from);
+            if (m <= init_verify_) {
+                std::vector<int8_t> ex;
+                verified = uq.best(ex, threads_.get());
+            }
+        }
+        if (b > fm + tol || force) {
+            best = b;
+            replaced = true;
+            for (int i = 0; i < R; ++i) best_r[i] = side[i];
+            for (int j = 0; j < D; ++j) best_d[j] = side[R + j];
+        }
+    } else if (cons_fm_ > 0) {
+        // FM from the best-scoring other candidates (FM from the initial bipartition, sp.part_r / part_d, is done)
+        method = 'C';
+        ++consfm_;
+        std::vector<int8_t> sides;
+        std::vector<double> scores;
+        std::vector<int> kinds;
+        cons_.alternatives(sp, sc, pool_, cons_alt_, sides, scores, kinds);
+        ncand = static_cast<int>(kinds.size());
+        auto key = [&](const int8_t* s) {          // unit 0 on side 0
+            std::string k(m, '0');
+            for (int u = 0; u < m; ++u) k[u] = static_cast<char>('0' + (s[u] ^ s[0]));
+            return k;
+        };
+        std::vector<int8_t> init(sp.part_r);
+        init.insert(init.end(), sp.part_d.begin(), sp.part_d.end());
+        const std::string k0 = key(init.data());
+        std::vector<int> idx(ncand);
+        for (int q = 0; q < ncand; ++q) idx[q] = q;
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return scores[a] > scores[b]; });
+        int runs = 1;
+        for (int q : idx) {
+            if (runs >= cons_fm_) break;
+            const int8_t* s = &sides[static_cast<size_t>(q) * m];
+            if (key(s) == k0) continue;
+            ++runs;
+            sc.set_partition(std::vector<int8_t>(s, s + R), std::vector<int8_t>(s + R, s + m));
+            for (int itr = 0;;) {
+                ++passes;
+                if (!fm_pass(sp, sc, nullptr, std::nan(""))) break;
+                if (++itr > 5) break;
+            }
+            const double v = sc.score();
+            if (v > best + tol) {
+                best = v;
+                from = kinds[q];
+                replaced = true;
+                for (int i = 0; i < R; ++i) best_r[i] = static_cast<int8_t>(sc.part_real(i));
+                for (int j = 0; j < D; ++j) best_d[j] = static_cast<int8_t>(sc.part_dummy(j));
+            }
+        }
+    } else if (init_starts_ > 0) {
+        method = 'K';
+        ++starts_;
+        std::mt19937_64 rng(h);
+        const int kmax = std::max(2, m / 10);
+        for (int s = 0; s < init_starts_; ++s) {      // FM from the best so far with 2..kmax random units moved
+            std::vector<int8_t> r = best_r, d = best_d;
+            int cnt[2] = {0, 0};
+            for (int8_t x : r) ++cnt[x];
+            for (int8_t x : d) ++cnt[x];
+            const int k = 2 + static_cast<int>(rng() % static_cast<uint64_t>(kmax - 1));
+            for (int j = 0; j < k; ++j) {
+                const int u = static_cast<int>(rng() % static_cast<uint64_t>(m));
+                int8_t& x = u < R ? r[u] : d[u - R];
+                if (cnt[x] <= 2) continue;
+                --cnt[x];
+                x = static_cast<int8_t>(1 - x);
+                ++cnt[x];
+            }
+            sc.set_partition(r, d);
+            for (int itr = 0;;) {
+                ++passes;
+                if (!fm_pass(sp, sc, nullptr, std::nan(""))) break;
+                if (++itr > 5) break;
+            }
+            const double v = sc.score();
+            if (v > best + tol) {
+                best = v;
+                from = 3;
+                replaced = true;
+                for (int i = 0; i < R; ++i) best_r[i] = static_cast<int8_t>(sc.part_real(i));
+                for (int j = 0; j < D; ++j) best_d[j] = static_cast<int8_t>(sc.part_dummy(j));
+            }
+        }
+    } else {
+        return;
+    }
+    sc.set_partition(replaced ? best_r : cur_r, replaced ? best_d : cur_d);
+    if (replaced) {
+        const double v = sc.score();
+        if (std::fabs(v - best) > std::max(1e-6, 1e-9 * std::fabs(best)))
+            throw std::logic_error("best start: the scorer gives " + std::to_string(v) + ", expected " + std::to_string(best));
+        ++(method == 'E' || method == 'X' ? exact_better_ : method == 'L' ? local_better_ : method == 'C' ? consfm_better_ : starts_better_);
+    }
+    if (exact_log_) {
+        std::lock_guard<std::mutex> lk(log_mu_);
+        std::fprintf(exact_log_, "%d\t%d\t%c\t%.17g\t%.17g\t%d\t%.3f\t%d\t%.17g\t%d\n", R, D, method, fm, best, replaced ? 1 : 0,
+                     since(t0), replaced ? from : -1, verified, ncand);
+    }
 }
 
 // One FM pass (QFM2.oneInteration + swapMax): repeatedly move the unlocked unit with the largest gain
