@@ -78,15 +78,20 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "consensus.hpp"
+#include "gdl_prep.hpp"
+#include "gdl_scorer.hpp"
+#include "thread_pool.hpp"
 #include "forest.hpp"
 #include "greedy.hpp"
 #include "newick.hpp"
@@ -146,7 +151,8 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
 }
 
 [[noreturn]] void usage() {
-    std::fprintf(stderr, "usage: wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [--write-consensus <file>]\n"
+    std::fprintf(stderr, "usage: wqfm-tree -i <gene trees> -o <output> [--mode auto|tree|gdl] [--species-delim C] [-a <gene-species map>]\n"
+                         "                 [-c <consensus tree>] [--write-consensus <file>]\n"
                          "                 [-t threads (default 1)] [--relative-eps] [--fm-patience K] [--fm-keep-flips] [--resolve-polytomies] [--taxa-order <file>] [--trace <file>]\n"
                          "                 [--replay <java trace>] [--no-compress] [--quiet] [--progress <seconds, default 10>]\n"
                          "                 [--subproblem-log <file>] [--weight support|length|hybrid] [--support-scale MIN MAX]\n"
@@ -155,9 +161,89 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
                          "                 [--init-kicks N] [--init-starts R] [--init-seed S] [--exact-log <file>] [--exact-no-fm]\n"
                          "                 [--cons-fm N] [--cons-dummy LO,HI] [--cons-dummy-max A] [--cons-collapse F]\n"
                          "                 [--cons-alternatives N] [--cons-groupings K] [--cons-pool P]\n"
+                         "       GDL mode (multi-copy gene-family trees; auto: if a species occurs twice in a tree):\n"
+                         "                 [--write-rooted <file>] [--write-decomposed <file>] [-t threads] [--quiet]\n"
                          "       wqfm-tree --quartets -i <weighted quartets or gene trees> -o <output> [-t threads]\n"
                          "                 [--write-quartets <file>] [--quartet-beta B] [--qfm-jdk N] [--resolve-polytomies] [--quiet]\n");
     std::exit(2);
+}
+
+// wQFM-GDL-T: root and tag the gene-family trees as DISCO does, decompose them for the consensus, and search with
+// the speciation-driven quartet score (GdlScorer). Leaf labels are species names here.
+void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, const std::string& cons_path,
+             const std::string& cons_out_path, const std::string& rooted_out, const std::string& decomp_out, SearchOptions opt,
+             const std::function<void(const std::string&)>& log, std::chrono::steady_clock::time_point t0) {
+    std::vector<std::string> labels;
+    for (const auto& t : gene_trees)
+        for (size_t v = 0; v < t.label.size(); ++v)
+            if (t.children[v].empty()) labels.push_back(t.label[v]);
+    const Taxa species = java_species_order(std::move(labels));
+    const int n = species.size(), k = static_cast<int>(gene_trees.size());
+    if (n < 4) throw std::runtime_error("fewer than 4 species");
+    log(std::to_string(k) + " gene-family trees, " + std::to_string(n) + " species; rooting, tagging and decomposing (DISCO)");
+    std::vector<FamilyTree> rooted(k);
+    std::vector<std::vector<char>> tags(k);
+    std::vector<std::vector<FamilyTree>> pieces(k);
+    const bool need_pieces = cons_path.empty() || !decomp_out.empty();
+    {
+        ThreadPool tp(opt.threads);
+        const SpeciesMap plain;
+        tp.parallel_for(k, [&](int g, int) {
+            FamilyTree t = family_tree(gene_trees[g], plain, species);
+            resolve_polytomies_dendropy(t);
+            disco_root(t, n);
+            tags[g] = disco_tag(t, n);
+            if (need_pieces) pieces[g] = disco_decompose(t, tags[g], n);
+            rooted[g] = std::move(t);
+        });
+    }
+    std::vector<ParsedTree>().swap(gene_trees);
+    if (!rooted_out.empty()) {
+        std::ofstream o(rooted_out);
+        for (const auto& t : rooted) o << newick(t, species) << "\n";
+    }
+    std::vector<FamilyTree> flat;
+    for (auto& p : pieces) for (auto& t : p) flat.push_back(std::move(t));
+    std::vector<std::vector<FamilyTree>>().swap(pieces);
+    if (!decomp_out.empty()) {
+        std::ofstream o(decomp_out);
+        for (const auto& t : flat) o << newick(t, species) << "\n";
+    }
+    const GdlData data = build_gdl_data(rooted, tags, n);
+    std::vector<FamilyTree>().swap(rooted);
+    log(std::to_string(data.speciation_nodes) + " speciation and " + std::to_string(data.duplication_nodes) + " duplication nodes; " +
+        std::to_string(data.anchors()) + " distinct speciation tripartitions over " + std::to_string(data.components()) + " species sets");
+
+    std::string cons_newick;
+    if (!cons_path.empty()) {
+        std::ifstream in(cons_path);
+        std::string line;
+        while (std::getline(in, line) && line.find('(') == std::string::npos) {}
+        if (line.find('(') == std::string::npos) throw std::runtime_error("no tree in " + cons_path);
+        cons_newick = line;
+    } else {
+        log("building the greedy consensus of " + std::to_string(flat.size()) + " decomposed single-copy trees");
+        cons_newick = greedy_consensus_family(flat, n, species);
+    }
+    std::vector<FamilyTree>().swap(flat);
+    if (!cons_out_path.empty()) std::ofstream(cons_out_path) << cons_newick << "\n";
+    ConsensusPartitioner cons(parse_newick(cons_newick), species);
+
+    Forest stub;                       // the search needs only the numbers of species and trees from it
+    stub.n = n;
+    stub.k = k;
+    opt.gdl = &data;
+    log("searching with " + std::to_string(opt.threads) + " thread(s)");
+    Search search(stub, cons, nullptr, nullptr, opt);
+    const SpeciesTree tree = search.run();
+    std::ofstream(out_path) << tree.newick(species) << "\n";
+    log("search finished; species tree written to " + out_path);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const SearchStats st = search.stats();
+    std::fprintf(stderr, "GDL: species %d, gene-family trees %d, tripartitions %d; subproblems %ld, FM passes %ld, moves %ld; "
+                         "%d threads; %.2f s\n", n, k, data.anchors(), st.subproblems, st.passes, st.moves, st.threads, secs);
+    std::fprintf(stderr, "time (summed over threads): initial bipartitions %.2f s, FM passes %.2f s, subproblem setup %.2f s\n",
+                 st.t_initial, st.t_fm, st.t_setup);
 }
 
 }  // namespace
@@ -165,6 +251,8 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
 int main(int argc, char** argv) {
     std::string in_path, cons_path, out_path, order_path, trace_path, replay_path, cons_out_path, sublog_path;
     std::string exact_log_path;
+    std::string mode = "auto", map_path, rooted_out_path, decomp_out_path;
+    SpeciesMap smap;
     SearchOptions opt;
     bool quiet = false, resolve = false;
     double support_max = -1;                     // --support-scale MAX; < 0: from the data
@@ -244,6 +332,11 @@ int main(int argc, char** argv) {
         else if (arg == "--quartet-beta") qfm.beta = std::atof(value().c_str());
         else if (arg == "--qfm-jdk") qfm.jdk = std::atoi(value().c_str());
         else if (arg == "-t") opt.threads = std::max(1, std::atoi(value().c_str()));
+        else if (arg == "--mode") { mode = value(); if (mode != "auto" && mode != "tree" && mode != "gdl") usage(); }
+        else if (arg == "--species-delim") { const std::string v = value(); if (v.size() != 1) usage(); smap.delim = v[0]; }
+        else if (arg == "-a") map_path = value();
+        else if (arg == "--write-rooted") rooted_out_path = value();
+        else if (arg == "--write-decomposed") decomp_out_path = value();
         else usage();
     }
     if (in_path.empty() || out_path.empty()) usage();
@@ -309,6 +402,34 @@ int main(int argc, char** argv) {
         }
         log("reading gene trees from " + in_path);
         std::vector<ParsedTree> gene_trees = read_trees(in_path);
+        if (!map_path.empty()) smap.table = read_species_table(map_path);
+        if (smap.delim || !smap.table.empty())        // leaves become species names
+            for (auto& t : gene_trees)
+                for (size_t v = 0; v < t.label.size(); ++v)
+                    if (t.children[v].empty()) t.label[v] = smap.species(t.label[v]);
+        bool gdl = mode == "gdl";
+        if (mode == "auto") {                          // multi-copy: a species twice in one tree
+            std::unordered_set<std::string> seen_in_tree;
+            for (const auto& t : gene_trees) {
+                seen_in_tree.clear();
+                for (size_t v = 0; v < t.label.size() && !gdl; ++v)
+                    if (t.children[v].empty() && !seen_in_tree.insert(t.label[v]).second) gdl = true;
+                if (gdl) break;
+            }
+        }
+        if (gdl) {
+            if (!trace_path.empty() || !replay_path.empty() || !order_path.empty() || !sublog_path.empty() || opt.weighting ||
+                opt.tqmc || opt.weak_alpha || opt.fm_skip_weak || opt.kappa != 1 || opt.power != 0 || opt.dummy_gamma != 0 ||
+                opt.init_kappa >= 0 || resolve || opt.init_exact > 0 || opt.init_local > 0 || opt.init_starts > 0 || opt.exact_no_fm ||
+                opt.cons_fm > 0 || !exact_log_path.empty())
+                throw std::runtime_error("GDL mode: --trace, --replay, --taxa-order, --subproblem-log, --weight, --resolve-polytomies "
+                                         "and the experimental objectives and starts apply to wQFM-TREE only");
+            log("GDL mode (wQFM-GDL-T)" + std::string(mode == "auto" ? ": a species occurs more than once in a gene tree" : ""));
+            run_gdl(gene_trees, out_path, cons_path, cons_out_path, rooted_out_path, decomp_out_path, opt, log, t0);
+            return 0;
+        }
+        if (!rooted_out_path.empty() || !decomp_out_path.empty())
+            throw std::runtime_error("--write-rooted and --write-decomposed apply to GDL mode only");
 
         std::unique_ptr<Replay> replay;
         if (!replay_path.empty()) replay = std::make_unique<Replay>(Replay::load(replay_path));

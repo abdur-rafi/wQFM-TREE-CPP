@@ -1,0 +1,343 @@
+// Brute-force check of GdlScorer (and build_gdl_data) on random small rooted multi-copy gene-family trees.
+//
+// usage: gdl_brute_check [seed] [trials]
+//
+// The reference enumerates every set of four leaves of every tree, keeps the speciation-driven quartets (four
+// distinct species; the most recent common ancestor of every three of them is a speciation node) whose species
+// belong to four distinct units, and counts one quartet per equivalence class (tree, anchor LCA, four species).
+// A class's weight is the product of its species' locus-aware weights at the anchor LCA u: 1 for a real taxon,
+// 1 / (nested coefficient over the species present at u) for a taxon under a dummy, where the species present at
+// u are those below u and in the sibling subtrees of the speciation nodes on the path from u to the root
+// (Java DummyTaxon.calcDivCoeffsWithAbsentTaxa). It then checks the score (kappa 1 and 0), every real and dummy
+// gain (by moving the unit and recomputing), batch scores and swaps; and on complete single-copy trees that
+// GdlScorer equals Scorer (the wQFM-TREE objective). Exit status 0 iff all agree to 1e-9 (relative).
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <cstdio>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "../src/forest.hpp"
+#include "../src/gdl_prep.hpp"
+#include "../src/gdl_scorer.hpp"
+#include "../src/scorer.hpp"
+#include "../src/thread_pool.hpp"
+#include "../src/units.hpp"
+
+using namespace wqfm;
+
+namespace {
+
+std::mt19937_64 rng;
+bool debug = false;
+int uni(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); }
+
+FamilyTree random_tree(int leaves, int n, bool single_copy) {
+    FamilyTree t;
+    std::vector<int> roots, sp(n);
+    for (int s = 0; s < n; ++s) sp[s] = s;
+    std::shuffle(sp.begin(), sp.end(), rng);
+    for (int i = 0; i < leaves; ++i) roots.push_back(t.add(single_copy ? sp[i] : uni(0, n - 1)));
+    while (roots.size() > 1) {
+        const int i = uni(0, static_cast<int>(roots.size()) - 1);
+        const int a = roots[i];
+        roots.erase(roots.begin() + i);
+        const int j = uni(0, static_cast<int>(roots.size()) - 1);
+        const int b = roots[j];
+        roots.erase(roots.begin() + j);
+        const int v = t.add();
+        t.children[v] = {a, b};
+        t.parent[a] = t.parent[b] = v;
+        roots.push_back(v);
+    }
+    t.root = roots[0];
+    return t;
+}
+
+struct Units {
+    std::vector<int> unit_of;    // species -> unit (0..R-1 real, R+j dummy j)
+    Subproblem sp;
+};
+
+// random reals and nested dummies over all n species
+Units random_units(int n, DummyPool& pool, bool no_dummies) {
+    std::vector<int> s(n);
+    for (int i = 0; i < n; ++i) s[i] = i;
+    std::shuffle(s.begin(), s.end(), rng);
+    Units u;
+    const int R = no_dummies ? n : uni(1, n - 1);
+    u.sp.reals.assign(s.begin(), s.begin() + R);
+    std::vector<int> rest(s.begin() + R, s.end());
+    // build top dummies, some nested, recursively from random groups
+    std::function<int(std::vector<int>)> make = [&](std::vector<int> taxa) -> int {
+        if (taxa.size() >= 3 && uni(0, 2) > 0) {
+            const int cut = uni(1, static_cast<int>(taxa.size()) - 1);
+            std::vector<int> a(taxa.begin(), taxa.begin() + cut), b(taxa.begin() + cut, taxa.end());
+            const int sub = make(b);
+            if (uni(0, 3) == 0 && a.size() >= 2) {        // two sub-dummies, no direct reals
+                const int cut2 = uni(1, static_cast<int>(a.size()) - 1);
+                const int sub2 = make(std::vector<int>(a.begin(), a.begin() + cut2));
+                std::vector<int> a2(a.begin() + cut2, a.end());
+                return pool.add(a2, {sub, sub2});
+            }
+            return pool.add(a, {sub});
+        }
+        return pool.add(taxa, {});
+    };
+    while (!rest.empty()) {
+        const int take = uni(1, static_cast<int>(rest.size()));
+        u.sp.dummies.push_back(make(std::vector<int>(rest.begin(), rest.begin() + take)));
+        rest.erase(rest.begin(), rest.begin() + take);
+    }
+    u.unit_of.assign(n, -1);
+    for (int i = 0; i < R; ++i) u.unit_of[u.sp.reals[i]] = i;
+    for (size_t j = 0; j < u.sp.dummies.size(); ++j)
+        for (int x : pool[u.sp.dummies[j]].flat) u.unit_of[x] = R + static_cast<int>(j);
+    return u;
+}
+
+void nested(const DummyPool& pool, int id, double mult, const std::vector<char>& present, std::vector<double>& coeff) {
+    const Dummy& d = pool[id];
+    double sz = 0;
+    for (int r : d.reals) sz += present[r];
+    std::vector<char> has(d.subs.size(), 0);
+    for (size_t i = 0; i < d.subs.size(); ++i) {
+        for (int y : pool[d.subs[i]].flat) if (present[y]) { has[i] = 1; break; }
+        sz += has[i];
+    }
+    for (int r : d.reals) if (present[r]) coeff[r] = sz * mult;
+    for (size_t i = 0; i < d.subs.size(); ++i) if (has[i]) nested(pool, d.subs[i], sz * mult, present, coeff);
+}
+
+struct SatVio { double sat = 0, vio = 0; };
+
+// the reference: weighted satisfied and violated SQ classes
+SatVio brute(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n, const Units& u,
+             const DummyPool& pool, const std::vector<int>& side_of_unit) {
+    SatVio out;
+    const int R = static_cast<int>(u.sp.reals.size());
+    for (size_t g = 0; g < trees.size(); ++g) {
+        const FamilyTree& t = trees[g];
+        const int m = static_cast<int>(t.parent.size());
+        std::vector<int> depth(m, 0), leaves;
+        for (int v : t.postorder()) if (t.leaf(v)) leaves.push_back(v);
+        std::vector<int> pre = t.postorder();
+        std::reverse(pre.begin(), pre.end());
+        for (int v : pre) if (t.parent[v] >= 0) depth[v] = depth[t.parent[v]] + 1;
+        auto lca = [&](int a, int b) {
+            while (depth[a] > depth[b]) a = t.parent[a];
+            while (depth[b] > depth[a]) b = t.parent[b];
+            while (a != b) { a = t.parent[a]; b = t.parent[b]; }
+            return a;
+        };
+        auto below = [&](int v) {
+            std::vector<int> s, st{v};
+            while (!st.empty()) {
+                const int x = st.back();
+                st.pop_back();
+                if (t.leaf(x)) s.push_back(t.species[x]);
+                for (int c : t.children[x]) st.push_back(c);
+            }
+            return s;
+        };
+        // species present at each speciation node u (for its locus-aware weights)
+        std::vector<std::vector<char>> present(m);
+        for (int v : t.postorder()) {
+            if (t.leaf(v) || !spec[g][v]) continue;
+            std::vector<char> pr(n, 0);
+            for (int s : below(v)) pr[s] = 1;
+            for (int x = v; t.parent[x] >= 0; x = t.parent[x]) {
+                const int p = t.parent[x];
+                if (!spec[g][p]) continue;
+                for (int c : t.children[p]) if (c != x) for (int s : below(c)) pr[s] = 1;
+            }
+            present[v] = pr;
+        }
+        std::vector<std::vector<int>> seen;     // (anchor, sorted species) already counted
+        const int L = static_cast<int>(leaves.size());
+        for (int i = 0; i < L; ++i) for (int j = i + 1; j < L; ++j) for (int k = j + 1; k < L; ++k) for (int l = k + 1; l < L; ++l) {
+            const int q[4] = {leaves[i], leaves[j], leaves[k], leaves[l]};
+            int s[4];
+            for (int x = 0; x < 4; ++x) s[x] = t.species[q[x]];
+            bool distinct = true;
+            for (int x = 0; x < 4; ++x) for (int y = x + 1; y < 4; ++y) distinct &= s[x] != s[y];
+            if (!distinct) continue;
+            bool sq = true;
+            for (int skip = 0; skip < 4; ++skip) {
+                int z[3], c = 0;
+                for (int x = 0; x < 4; ++x) if (x != skip) z[c++] = q[x];
+                sq &= static_cast<bool>(spec[g][lca(lca(z[0], z[1]), z[2])]);
+            }
+            if (!sq) continue;
+            // topology: the pairing with the smallest path-length sum
+            auto dist = [&](int a, int b) { return depth[a] + depth[b] - 2 * depth[lca(a, b)]; };
+            const int pairs[3][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2}};
+            int best = 0, bd = 1 << 30;
+            for (int p = 0; p < 3; ++p) {
+                const int dd = dist(q[pairs[p][0]], q[pairs[p][1]]) + dist(q[pairs[p][2]], q[pairs[p][3]]);
+                if (dd < bd) { bd = dd; best = p; }
+            }
+            const int a = q[pairs[best][0]], b = q[pairs[best][1]], c = q[pairs[best][2]], d = q[pairs[best][3]];
+            const int x = lca(a, b), y = lca(c, d);
+            int anchor;
+            auto anc = [&](int hi, int lo) { while (depth[lo] > depth[hi]) lo = t.parent[lo]; return lo == hi; };
+            if (anc(y, x)) {                    // ((a,b),c),d: the anchors are x and where the nearer of c, d joins
+                const int u1 = lca(x, c), u2 = lca(x, d);
+                anchor = depth[u1] > depth[u2] ? u1 : u2;
+            } else if (anc(x, y)) {
+                const int u1 = lca(y, a), u2 = lca(y, b);
+                anchor = depth[u1] > depth[u2] ? u1 : u2;
+            } else {
+                anchor = lca(x, y);
+            }
+            std::vector<int> key{anchor, s[0], s[1], s[2], s[3]};
+            std::sort(key.begin() + 1, key.end());
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            const int ua = u.unit_of[t.species[a]], ub = u.unit_of[t.species[b]], uc = u.unit_of[t.species[c]], ud = u.unit_of[t.species[d]];
+            if (ua == ub || ua == uc || ua == ud || ub == uc || ub == ud || uc == ud) continue;
+            // locus-aware weight at the anchor
+            std::vector<double> coeff(n, 0.0);
+            for (size_t j2 = 0; j2 < u.sp.dummies.size(); ++j2) nested(pool, u.sp.dummies[j2], 1, present[anchor], coeff);
+            double w = 1;
+            for (int leaf : {a, b, c, d}) {
+                const int sp = t.species[leaf];
+                if (u.unit_of[sp] >= R) w /= coeff[sp];
+            }
+            const int pa = side_of_unit[ua], pb = side_of_unit[ub], pc = side_of_unit[uc], pd = side_of_unit[ud];
+            if (debug) std::printf("  class tree %zu anchor %d: %d%d|%d%d species %d,%d|%d,%d units %d,%d|%d,%d w %.4g\n", g, anchor, 0,0,0,0,
+                                   t.species[a], t.species[b], t.species[c], t.species[d], ua, ub, uc, ud, w);
+            if (pa == pb && pc == pd && pa != pc) out.sat += w;
+            else if ((pa == pc && pb == pd && pa != pb) || (pa == pd && pb == pc && pa != pb)) out.vio += w;
+        }
+    }
+    return out;
+}
+
+bool close(double a, double b, double scale) { return std::fabs(a - b) <= 1e-9 * std::max({1.0, std::fabs(a), std::fabs(b), scale}); }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const uint64_t seed = argc > 1 ? std::stoull(argv[1]) : 1;
+    const int trials = argc > 2 ? std::stoi(argv[2]) : 300;
+    rng.seed(seed);
+    ThreadPool tp(3);
+    int fails = 0, checks = 0;
+    for (int trial = 0; trial < trials; ++trial) {
+        const bool single = trial % 5 == 4;        // complete single-copy trees: also compare with Scorer
+        const int n = uni(4, 9);
+        const int k = uni(1, 4);
+        std::vector<FamilyTree> trees;
+        std::vector<std::vector<char>> spec;
+        for (int g = 0; g < k; ++g) {
+            trees.push_back(random_tree(single ? n : uni(4, 13), n, single));
+            spec.push_back(disco_tag(trees.back(), n));
+        }
+        const GdlData data = build_gdl_data(trees, spec, n);
+        DummyPool pool;
+        const Units u = random_units(n, pool, trial % 7 == 0);
+        debug = std::getenv("GDL_DEBUG") && std::stoi(std::getenv("GDL_DEBUG")) == trial;
+        if (debug) {
+            Taxa tx;
+            for (int s2 = 0; s2 < n; ++s2) tx.add(std::to_string(s2));
+            for (size_t g = 0; g < trees.size(); ++g) {
+                std::printf("tree %zu: %s  tags:", g, newick(trees[g], tx).c_str());
+                for (int v : trees[g].postorder()) if (!trees[g].leaf(v)) std::printf(" %d%s", v, spec[g][v] ? "S" : "D");
+                std::printf("\n");
+            }
+            std::printf("reals:");
+            for (int r : u.sp.reals) std::printf(" %d", r);
+            for (int id : u.sp.dummies) std::printf("  dummy %s", pool.desc(id).c_str());
+            std::printf("\nanchors:");
+            for (int a2 = 0; a2 < data.anchors(); ++a2) std::printf(" (%d,%d|%d)x%g", data.a0[a2], data.a1[a2], data.ak[a2], data.mult[a2]);
+            std::printf("\ncomponents:");
+            for (int c2 = n; c2 < data.components(); ++c2) {
+                std::printf(" %d=[", c2);
+                for (int e = 0; e < data.nchildren(c2); ++e) std::printf("%s%d", e ? "," : "", data.children(c2)[e]);
+                std::printf("]");
+            }
+            std::printf("\n");
+        }
+        const int R = static_cast<int>(u.sp.reals.size()), D = static_cast<int>(u.sp.dummies.size());
+        std::vector<int> side(R + D);
+        for (int& x : side) x = uni(0, 1);
+        std::vector<int8_t> pr(side.begin(), side.begin() + R), pd(side.begin() + R, side.end());
+        GdlScorer sc(data);
+        if (trial % 2) sc.set_pool(&tp);
+        sc.setup(u.sp, pool);
+        sc.set_partition(pr, pd);
+        const SatVio base = brute(trees, spec, n, u, pool, side);
+        const double ref = base.sat - base.vio;
+        std::vector<double> gr, gd;
+        const double s1 = sc.gains(gr, gd);
+        auto fail = [&](const std::string& what, double got, double want) {
+            if (fails < 15) std::printf("trial %d (n=%d, k=%d, R=%d, D=%d): %s: got %.12g, want %.12g\n", trial, n, k, R, D, what.c_str(), got, want);
+            ++fails;
+        };
+        ++checks;
+        if (!close(s1, ref, sc.scale())) fail("score", s1, ref);
+        if (!close(sc.score(), ref, sc.scale())) fail("score()", sc.score(), ref);
+        sc.set_kappa(0);
+        if (!close(sc.score(), 2 * base.sat, sc.scale())) fail("kappa 0", sc.score(), 2 * base.sat);
+        sc.set_kappa(1);
+        for (int x = 0; x < R + D; ++x) {
+            std::vector<int> s2 = side;
+            s2[x] ^= 1;
+            const SatVio m = brute(trees, spec, n, u, pool, s2);
+            const double want = (m.sat - m.vio) - ref, got = x < R ? gr[x] : gd[x - R];
+            ++checks;
+            if (!close(got, want, sc.scale())) fail(std::string(x < R ? "real" : "dummy") + " gain " + std::to_string(x < R ? x : x - R), got, want);
+        }
+        // swaps, then a batch of random bipartitions
+        const int x = uni(0, R + D - 1);
+        if (x < R) sc.swap_real(x); else sc.swap_dummy(x - R);
+        std::vector<int> s3 = side;
+        s3[x] ^= 1;
+        {
+            const SatVio m = brute(trees, spec, n, u, pool, s3);
+            ++checks;
+            if (!close(sc.score(), m.sat - m.vio, sc.scale())) fail("after swap", sc.score(), m.sat - m.vio);
+        }
+        ScoreBatch batch;
+        std::vector<std::vector<int>> parts;
+        for (int q = 0; q < 3; ++q) {
+            std::vector<int> s4(R + D);
+            for (int& y : s4) y = uni(0, 1);
+            parts.push_back(s4);
+            for (int y : s4) batch.sides.push_back(static_cast<int8_t>(y));
+            batch.reset.push_back(1);
+            batch.off.push_back(0);
+        }
+        std::vector<double> out;
+        sc.scores(batch, out);
+        for (int q = 0; q < 3; ++q) {
+            const SatVio m = brute(trees, spec, n, u, pool, parts[q]);
+            ++checks;
+            if (!close(out[q], m.sat - m.vio, sc.scale())) fail("batch " + std::to_string(q), out[q], m.sat - m.vio);
+        }
+        if (single) {
+            // the same trees as an unrooted single-copy forest: the wQFM-TREE objective must agree
+            Taxa taxa;
+            for (int s = 0; s < n; ++s) taxa.add(std::to_string(s));
+            std::vector<ParsedTree> parsed;
+            for (const auto& t : trees) parsed.push_back(parse_newick(newick(t, taxa)));
+            const Forest f = make_forest(parsed, taxa);
+            Scorer ref_sc(f, true);
+            ref_sc.setup(u.sp, pool);
+            ref_sc.set_partition(pr, pd);
+            std::vector<double> rr, rd;
+            const double rs = ref_sc.gains(rr, rd);
+            ++checks;
+            if (!close(s1, rs, sc.scale())) fail("vs Scorer", s1, rs);
+            for (int y = 0; y < R; ++y) if (!close(gr[y], rr[y], sc.scale())) fail("vs Scorer real gain", gr[y], rr[y]);
+            for (int y = 0; y < D; ++y) if (!close(gd[y], rd[y], sc.scale())) fail("vs Scorer dummy gain", gd[y], rd[y]);
+        }
+    }
+    std::printf("%d trials, %d checks, %d failures\n", trials, checks, fails);
+    return fails ? 1 : 0;
+}
