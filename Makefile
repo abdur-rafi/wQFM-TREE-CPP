@@ -52,7 +52,7 @@ java:
 gdl-java:
 	tools/gdl/build_java_gdl.sh
 
-check: all java
+check: all java gdl-java
 	tools/check.sh
 
 clean:

@@ -7,6 +7,14 @@
 #  5. validate.sh:   full search, C++ replay of a Java trace: same tree, every score and gain within 1e-9
 #  6. threads:       byte-identical output with 1 and 4 threads
 #  7. consensus:     built-in greedy consensus equals PAUP's on the repo's 11-taxon example
+# GDL mode (wQFM-GDL-T; needs the wQFM-GDL repository, WQFM_GDL_DIR, default ../../wQFM-GDL):
+#  8. gdl_brute_check: GDL scorer (score, gains, swaps, batches; = Scorer on complete single-copy trees) vs explicit
+#                      enumeration of speciation-driven quartet classes with locus-aware weights
+#  9. gdl_prep_check:  polytomy resolution, DISCO rooting and decomposition equal DendroPy + disco.py on S25
+#                      (skipped unless $GDL_PYTHON, default python3, can import dendropy and treeswift)
+# 10. Java parity:     every subproblem's score and gains, and the final tree, equal the Java wQFM-GDL with the
+#                      tripartition key fixed (build/gdl-java-fixed) on S25
+# 11. GDL threads:     byte-identical output with 1 and 4 threads
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -52,4 +60,35 @@ cmp "$B/tmp/t1.tre" "$B/tmp/t4.tre" && echo "identical"
 echo "== built-in greedy consensus vs PAUP (11-taxon example in ../input)"
 "$B/wqfm-tree" -i "$HERE/../input/gtree_11tax_est_5genes_R1.tre-cleaned" -o "$B/tmp/c11.tre" --write-consensus "$B/tmp/c11.cons" 2> /dev/null
 python3 -I "$HERE/tools/compare/rf.py" "$HERE/../input/gtree_11tax_est_5genes_R1.tre-cleaned-cons.greedy.tree" "$B/tmp/c11.cons"
+G="${WQFM_GDL_DIR:-$HERE/../../wQFM-GDL}"
+echo "== GDL scorer vs brute force (speciation-driven quartet classes, locus-aware weights)"
+"$B/gdl_brute_check" 1 400
+"$B/gdl_brute_check" 2 400
+S25="$G/testData/S25_genetrees.newick"
+PY="${GDL_PYTHON:-python3}"
+if "$PY" -c 'import dendropy, treeswift' 2> /dev/null; then
+    echo "== GDL preprocessing vs DendroPy + DISCO (S25)"
+    T="$B/tmp/gdlref"
+    mkdir -p "$T"
+    "$PY" "$G/scripts/uniquify_leaves.py" "$S25" "$T/u.tre" > /dev/null
+    "$PY" "$G/scripts/treeCleaner.py" < "$T/u.tre" > "$T/c.tre"
+    "$PY" "$G/scripts/arb_resolve_polytomies.py" "$T/c.tre" > /dev/null 2>&1
+    "$PY" "$G/scripts/treeCleaner.py" < "$T/c.tre.resolved" > "$T/r.tre"
+    "$PY" "$G/scripts/disco.py" -i "$T/r.tre" -o "$T/rooted.tre" -d _ --no-decomp 2> /dev/null
+    "$PY" "$G/scripts/disco.py" -i "$T/r.tre" -o "$T/decomp.tre" -d _ 2> /dev/null
+    "$PY" "$G/scripts/treeCleaner.py" < "$T/rooted.tre" > "$T/rooted-c.tre"
+    "$PY" "$G/scripts/treeCleaner.py" < "$T/decomp.tre" > "$T/decomp-c.tre"
+    "$B/gdl_prep_check" "$T/u.tre" --delim _ --resolved "$T/r.tre" --rooted "$T/rooted-c.tre" --decomp "$T/decomp-c.tre"
+else
+    echo "== GDL preprocessing vs DendroPy + DISCO: skipped ($PY lacks dendropy or treeswift; set GDL_PYTHON)"
+fi
+echo "== GDL: C++ vs Java wQFM-GDL with the tripartition key fixed (S25)"
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25.tre" --write-rooted "$B/tmp/s25.rooted" --write-consensus "$B/tmp/s25.cons" --quiet 2> /dev/null
+java -Dgdl.dump="$B/tmp/s25.dump" -Dgdl.dumpmax=1000 -cp "$B/gdl-java-fixed/classes" src.Main "$B/tmp/s25.rooted" \
+    "$B/tmp/s25.cons" "$B/tmp/s25.java.tre" > /dev/null
+"$B/gdl_java_check" "$B/tmp/s25.rooted" "$B/tmp/s25.dump" | tail -1
+python3 -I "$HERE/tools/compare/rf.py" "$B/tmp/s25.java.tre" "$B/tmp/s25.tre"
+echo "== GDL threads: identical tree with 1 and 4 threads (S25)"
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25t4.tre" -t 4 --quiet 2> /dev/null
+cmp "$B/tmp/s25.tre" "$B/tmp/s25t4.tre" && echo "identical"
 echo "all checks passed"

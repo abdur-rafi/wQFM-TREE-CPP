@@ -14,6 +14,14 @@ multithreading, while running the same search as the published Java version.
   with about 1/6–1/9 of the memory.
 
 See [docs/astral2-results.md](docs/astral2-results.md) and [docs/phase3-status.md](docs/phase3-status.md).
+
+**GDL mode (wQFM-GDL-T).** The same program also runs [wQFM-GDL](https://github.com/abdur-rafi/wQFM-GDL)
+on multi-copy gene-family trees (gene duplication and loss): `--mode gdl`, or automatically when a species
+occurs twice in a gene tree. The whole Java pipeline is native here: DendroPy's polytomy resolution, DISCO's
+rooting, tagging and decomposition, PAUP's greedy consensus, and the speciation-driven-quartet search. Every
+subproblem's score and gains equal the Java version's, with one bug fixed (see
+[docs/gdl-status.md](docs/gdl-status.md)), and the output is byte-identical for any thread count.
+
 The repository also contains:
 
 - `prototype/gainsweep.cpp`: the core of one FM iteration at the top level (score, gains of every
@@ -38,6 +46,9 @@ for the oracle experiment (initial bipartitions from the true species tree).
 |---|---|
 | `src/` | the C++ implementation (`wqfm-tree`): parser, forest, scorer, consensus split, search, thread pool, greedy consensus, trace/replay; `qfm.cpp`: wQFM (2020) on explicit weighted quartets (`--quartets`); `qscore` (exact quartet score of a species tree) |
 | `tests/brute_check.cpp` | C++ scorer, polytomy resolution and quartet score vs explicit quartet enumeration |
+| `src/gdl_prep.*`, `src/gdl_scorer.*` | GDL mode: DendroPy/DISCO-equivalent preprocessing, the consensus of decomposed trees, species-set DAG and speciation tripartitions, the speciation-driven quartet scorer |
+| `tests/gdl_brute_check.cpp`, `tests/gdl_prep_check.cpp`, `tests/gdl_java_check.cpp` | GDL scorer vs explicit enumeration of speciation-driven quartet classes; preprocessing vs DendroPy/DISCO/PAUP output files; scores and gains vs Java wQFM-GDL dumps |
+| `tools/gdl/` | builds Java wQFM-GDL (as released, and with the tripartition key fixed) with dump and trace hooks |
 | `tests/bench_scorer.cpp` | kernel micro-benchmark (ns per node, checksum of all results) |
 | `tools/astral2/` | ASTRAL-II runs scored against true and published trees; Java/C++ validation batches; `run_methods.py`: weighted ASTRAL, TREE-QMC or wQFM-TREE sweeps (parallel single-thread jobs, resumable) |
 | `tools/oracle/` | oracle experiment: default vs true-tree initial bipartitions, quartet scores and FN rates |
@@ -62,13 +73,20 @@ Requirements: a C++20 compiler with `<barrier>` (Apple clang 16, GCC ≥ 11, cla
 ```sh
 make            # build/wqfm-tree, build/qscore, build/brute_check, build/bench_scorer, build/gainsweep
 make java       # Java reference + instrumented builds (from ../src; override with WQFM_TREE_DIR=...)
+make gdl-java   # Java wQFM-GDL builds for the GDL checks (from ../../wQFM-GDL)
 make check      # brute-force checks + exact Java/C++ agreement; fails on any mismatch
+                # (GDL_PYTHON=<python with dendropy and treeswift> adds the DendroPy/DISCO comparison)
 
 # species tree (built-in greedy consensus; or pass one with -c, e.g. PAUP's as in run.sh)
 build/wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [-t <threads>]
                 [--write-consensus <file>] [--relative-eps] [--fm-keep-flips] [--fm-patience K]
                 [--resolve-polytomies] [--taxa-order <file>] [--trace <file>] [--no-compress]
                 [--subproblem-log <file>] [--weight support|length|hybrid]
+
+# GDL mode: multi-copy gene-family trees (auto-detected; species = label, the text before C, or a gene->species map)
+build/wqfm-tree -i <gene-family trees> -o <output> [--mode gdl] [--species-delim C] [-a <gene species map>]
+                [-t <threads>] [-c <consensus tree>] [--write-consensus <file>]
+                [--write-rooted <file>] [--write-decomposed <file>]
 
 # wQFM (2020) instead: weighted quartets ("((a,b),(c,d)); w" lines), or gene trees (embedded quartets)
 build/wqfm-tree --quartets -i <weighted quartets | gene trees> -o <output> [-t <threads>]
