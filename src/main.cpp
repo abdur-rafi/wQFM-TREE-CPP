@@ -78,7 +78,16 @@
 //                 --sim-log FILE: one line per subproblem. --sim-ratio frac|z|tqmc (with --no-fm): choose among
 //                 the consensus edges (2+ units per side) and these candidates by F/T (= satisfied / (satisfied +
 //                 violated) for binary gene trees), (S - V)/sqrt(T), or TREE-QMC's (4S + 2V + 2D)/(2V + D)
-//                 instead of satisfied - violated
+//                 instead of satisfied - violated. --sim-always: the best similarity candidate is the start even
+//                 when the consensus one scores higher (then FM as usual). --sim-single: no consensus start and
+//                 nothing scored: the start is the split on the longest internal branch of the units'
+//                 neighbour-joining tree on the distance matrix (then FM as usual)
+//   --sv-alpha-search  experimental: satisfied - alpha violated with alpha chosen per subproblem by TREE-QMC's
+//                 bisection: alpha in [0, --sv-alpha-max A] (default 6) halved down to a width of 0.1, keeping the
+//                 bipartition of the largest alpha whose objective is positive with 2+ units per side. Each alpha gets
+//                 its own consensus start and FM; with --sim-starts and --no-fm (simB) the consensus edges (2+ units
+//                 per side) and the similarity candidates are compared at each alpha instead. The subproblem log
+//                 gets the alpha kept
 //   --no-fm       experimental: no FM passes; the initial bipartition (2+ units per side) is the split
 //                 (with --init-exact U --exact-no-fm, subproblems of up to U units still take the best of all)
 //   --weight support|length|hybrid  weighted quartets (as weighted ASTRAL): by 1 - prod(1 - s) over the
@@ -170,7 +179,8 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
                          "                 [--init-kicks N] [--init-starts R] [--init-seed S] [--exact-log <file>] [--exact-no-fm]\n"
                          "                 [--cons-fm N] [--cons-dummy LO,HI] [--cons-dummy-max A] [--cons-collapse F]\n"
                          "                 [--cons-alternatives N] [--cons-groupings K] [--cons-pool P]\n"
-                         "                 [--sim-starts LIST] [--sim-gene-max X] [--sim-ratio R] [--sim-log <file>] [--no-fm]\n"
+                         "                 [--sim-starts LIST] [--sim-gene-max X] [--sim-ratio R] [--sim-always] [--sim-single] [--sim-log <file>] [--no-fm]\n"
+                         "                 [--sv-alpha-search] [--sv-alpha-max A]\n"
                          "       wqfm-tree --quartets -i <weighted quartets or gene trees> -o <output> [-t threads]\n"
                          "                 [--write-quartets <file>] [--quartet-beta B] [--qfm-jdk N] [--resolve-polytomies] [--quiet]\n");
     std::exit(2);
@@ -225,6 +235,8 @@ int main(int argc, char** argv) {
         else if (arg == "--tqmc-dscale") opt.tqmc_dscale = std::atof(value().c_str());
         else if (arg == "--fm-skip-weak") opt.fm_skip_weak = true;
         else if (arg == "--weak-alpha") opt.weak_alpha = true;
+        else if (arg == "--sv-alpha-search") opt.sv_search = true;
+        else if (arg == "--sv-alpha-max") opt.sv_alpha_max = std::atof(value().c_str());
         else if (arg == "--weight") {
             const std::string w = value();
             opt.weighting = w == "support" ? 1 : w == "length" ? 2 : w == "hybrid" ? 3 : -1;
@@ -273,6 +285,8 @@ int main(int argc, char** argv) {
             if (opt.sim_ratio < 0) { std::fprintf(stderr, "error: --sim-ratio frac, z or tqmc\n"); return 2; }
         }
         else if (arg == "--no-fm") opt.no_fm = true;
+        else if (arg == "--sim-always") opt.sim_always = true;
+        else if (arg == "--sim-single") opt.sim_single = true;
         else if (arg == "--quartets") quartet_mode = true;
         else if (arg == "--write-quartets") quartets_out_path = value();
         else if (arg == "--quartet-beta") qfm.beta = std::atof(value().c_str());
@@ -481,6 +495,9 @@ int main(int argc, char** argv) {
                      st.t_initial, st.t_fm, st.t_setup);
         if (opt.tqmc_search)
             std::fprintf(stderr, "search over alpha: %ld of %ld subproblems without a positive cut\n", st.tqmc_unresolved, st.subproblems);
+        if (opt.sv_search)
+            std::fprintf(stderr, "search over alpha (satisfied - alpha violated): %ld of %ld subproblems without a positive split\n",
+                         st.tqmc_unresolved, st.subproblems);
         if (opt.fm_skip_weak || opt.weak_alpha)
             std::fprintf(stderr, "weak subproblems: %ld of %ld; without a positive cut at alpha < 3: %ld\n", st.weak, st.subproblems, st.tqmc_unresolved);
         if (opt.init_exact > 0 || opt.init_local > 0 || opt.init_starts > 0 || opt.cons_fm > 0)

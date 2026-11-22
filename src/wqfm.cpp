@@ -101,7 +101,9 @@ Search::Search(const Forest& f, const ConsensusPartitioner& cons, Trace* trace, 
       tqmc_dscale_(opt.tqmc_dscale), fm_alpha_(opt.tqmc ? opt.tqmc_alpha : std::nan("")),
       fm_skip_weak_(opt.fm_skip_weak), weak_alpha_(opt.weak_alpha), weighting_(opt.weighting), smin_(opt.support_min), smax_(opt.support_max) {
     if ((tqmc_search_ || weak_alpha_) && (trace || replay)) throw std::runtime_error("the search over alpha cannot be traced or replayed");
-    if (sublog_) std::fprintf(sublog_, "# reals\tdummies\tinitial_score\tfinal_score\tfm_passes\tchanged\tinitial_T\tfinal_T\n");
+    if (sublog_)
+        std::fprintf(sublog_, "# reals\tdummies\tinitial_score\tfinal_score\tfm_passes\tchanged\tinitial_T\tfinal_T%s\n",
+                     opt.sv_search ? "\talpha" : "");
     init_exact_ = opt.init_exact;
     init_local_ = opt.init_local;
     init_verify_ = opt.init_verify;
@@ -130,9 +132,26 @@ Search::Search(const Forest& f, const ConsensusPartitioner& cons, Trace* trace, 
     no_fm_ = opt.no_fm;
     sim_log_ = opt.sim_log;
     sim_ratio_ = opt.sim_ratio;
+    sim_always_ = opt.sim_always;
+    sim_single_ = opt.sim_single;
+    if (sim_single_ && (!sim_ || sim_ratio_ || sim_always_))
+        throw std::runtime_error("--sim-single needs --sim-starts with a matrix (and no --sim-ratio or --sim-always)");
+    if (sim_always_ && (!sim_ || sim_ratio_)) throw std::runtime_error("--sim-always needs --sim-starts (and no --sim-ratio)");
     if (sim_ratio_ && (!sim_ || !no_fm_)) throw std::runtime_error("--sim-ratio needs --sim-starts and --no-fm");
     if (sim_ratio_ && (kappa_ != 1 || opt.dummy_gamma != 0 || opt.weighting))
         throw std::runtime_error("--sim-ratio needs the default objective (unweighted, --kappa 1, --dummy-gamma 0)");
+    sv_search_ = opt.sv_search;
+    sv_max_ = opt.sv_alpha_max;
+    if (sv_search_) {
+        if (opt.weighting || opt.kappa != 1 || opt.power != 0 || opt.dummy_gamma != 0 || opt.init_kappa >= 0 || opt.tqmc ||
+            opt.fm_skip_weak || opt.weak_alpha || sim_ratio_ || sim_always_ || sim_single_ || init_exact_ > 0 || init_local_ > 0 ||
+            init_starts_ > 0 || cons_fm_ > 0)
+            throw std::runtime_error("--sv-alpha-search needs the default objective (unweighted) and no other start or search option");
+        if (no_fm_ != (sim_ != nullptr))
+            throw std::runtime_error("--sv-alpha-search: with --sim-starts it needs --no-fm (simB); without, no --no-fm");
+        if (trace || replay) throw std::runtime_error("the search over alpha cannot be traced or replayed");
+        if (!(sv_max_ > 0.1)) throw std::runtime_error("--sv-alpha-max must exceed 0.1");
+    }
     if (sim_ || no_fm_) {
         if (opt.power != 0 || opt.tqmc || opt.fm_skip_weak || opt.weak_alpha)
             throw std::runtime_error("--sim-starts and --no-fm need an objective the scorer computes directly (no --power, --tqmc-alpha, "
@@ -273,8 +292,28 @@ std::unique_ptr<IScorer> Search::prepare(Subproblem& sp, const IScorer* parent, 
     else sc->setup(sp, pool_);
     add_time(t_setup_, since(t0));
     t0 = Clock::now();
-    cons_.make(sp, true, *sc, pool_, trace_, replay_);   // Java passes allowSingleton = true
-    if (sim_ || no_fm_) sim_start(sp, *sc);
+    if (sim_single_) {                         // one similarity split, no consensus start, nothing scored
+        std::vector<int8_t> side;
+        if (sim_->single(sp, pool_, side)) {
+            const size_t R = sp.reals.size();
+            sp.part_r.assign(side.begin(), side.begin() + static_cast<std::ptrdiff_t>(R));
+            sp.part_d.assign(side.begin() + static_cast<std::ptrdiff_t>(R), side.end());
+            ++sim_n_;
+            ++sim_better_;
+            if (sim_log_) {
+                sc->set_partition(sp.part_r, sp.part_d);
+                const double v = sc->score();
+                std::lock_guard<std::mutex> lk(log_mu_);
+                std::fprintf(sim_log_, "%zu\t%zu\tnan\t%.17g\t1\t%d\t1\t%.3f\tnan\tnan\tnan\tnan\tnan\n", R, sp.dummies.size(), v,
+                             static_cast<int>(SimilarityStarts::NJ_DIST), since(t0));
+            }
+        } else {
+            cons_.make(sp, true, *sc, pool_, trace_, replay_);
+        }
+    } else {
+        cons_.make(sp, true, *sc, pool_, trace_, replay_);   // Java passes allowSingleton = true
+        if (sim_ || no_fm_) sim_start(sp, *sc);
+    }
     add_time(t_initial_, since(t0));
     return sc;
 }
@@ -344,6 +383,8 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
     }
     if (tqmc_search_) {
         if (!search_alpha(sp, *sc, 0, 6, pass)) ++tqmc_unresolved_;
+    } else if (sv_search_ && !no_fm_) {
+        if (!search_sv_alpha(sp, *sc, 0, sv_max_, pass)) ++tqmc_unresolved_;
     } else if (!skip) for (int itr = 0;;) {    // QFM2.recurse: while(oneInteration) if(++itr > 5) break
         const Replay::Pass* rp = nullptr;
         if (rs) {
@@ -375,8 +416,10 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
         for (size_t i = 0; i < init_r.size(); ++i) { same &= init_r[i] == sp.part_r[i]; flipped &= init_r[i] != sp.part_r[i]; }
         for (size_t j = 0; j < init_d.size(); ++j) { same &= init_d[j] == sp.part_d[j]; flipped &= init_d[j] != sp.part_d[j]; }
         std::lock_guard<std::mutex> lk(log_mu_);
-        std::fprintf(sublog_, "%zu\t%zu\t%.17g\t%.17g\t%zu\t%d\t%.17g\t%.17g\n", sp.reals.size(), sp.dummies.size(),
+        std::fprintf(sublog_, "%zu\t%zu\t%.17g\t%.17g\t%zu\t%d\t%.17g\t%.17g", sp.reals.size(), sp.dummies.size(),
                      initial_score, final_score, pass, same || flipped ? 0 : 1, initial_T, total(*sc));
+        if (sv_search_) std::fprintf(sublog_, "\t%.4g", sp.sv_alpha);
+        std::fputc('\n', sublog_);
     }
 
     // divide: each side gets a new dummy taxon standing for the other side
@@ -451,6 +494,48 @@ bool Search::search_alpha(Subproblem& sp, IScorer& sc, double lower, double uppe
     }
     if (found) sc.set_partition(keep_r, keep_d);
     sc.set_kappa(power_ == 0 && !tqmc_ ? kappa_ : 1.0);   // as acquire() left it
+    return found;
+}
+
+// sv_search without no_fm: search_alpha's bisection with satisfied - alpha violated (kappa = 2 alpha / (1 + alpha), so
+// 2F - kappa T > 0 iff S + U/2 > alpha (V + U/2)): each alpha in [lower, upper] gets the consensus start chosen at that
+// alpha and FM passes at that alpha; the bipartition of the largest alpha whose objective is positive with 2+ units per
+// side is kept (sp.sv_alpha). Returns false if no alpha qualifies; the bipartition is then the smallest alpha's.
+bool Search::search_sv_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes) {
+    const int n = sc.reals() + sc.dummies();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<int8_t> keep_r, keep_d;
+    bool found = false;
+    sp.sv_alpha = nan;
+    while (lower + 0.1 < upper) {
+        const double alpha = (lower + upper) / 2, K = 2 * alpha / (1 + alpha);
+        sc.set_kappa(K);
+        cons_.make(sp, true, sc, pool_, nullptr, nullptr);
+        sc.set_partition(sp.part_r, sp.part_d);
+        for (int itr = 0;;) {
+            ++passes;
+            if (!fm_pass(sp, sc, nullptr, nan)) break;
+            if (++itr > 5) break;
+        }
+        sc.set_kappa(0);
+        const double s0 = sc.score();             // 2F
+        sc.set_kappa(1);
+        const double T = s0 - sc.score();
+        const int a = side0_units(sc);
+        if (s0 - K * T > 1e-9 * T && T > 0 && a > 1 && n - a > 1) {
+            lower = alpha;
+            found = true;
+            sp.sv_alpha = alpha;
+            keep_r.resize(sp.reals.size());
+            keep_d.resize(sp.dummies.size());
+            for (size_t i = 0; i < keep_r.size(); ++i) keep_r[i] = static_cast<int8_t>(sc.part_real(static_cast<int>(i)));
+            for (size_t j = 0; j < keep_d.size(); ++j) keep_d[j] = static_cast<int8_t>(sc.part_dummy(static_cast<int>(j)));
+        } else {
+            upper = alpha;
+        }
+    }
+    if (found) sc.set_partition(keep_r, keep_d);
+    sc.set_kappa(kappa_);
     return found;
 }
 
@@ -621,7 +706,7 @@ void Search::best_start(Subproblem& sp, IScorer& sc, size_t& passes) {
 
 // sim / no_fm (SearchOptions), after the consensus initial bipartition: with no_fm a one-unit side is not allowed
 // (FM would move it), so the best consensus candidate with 2+ units per side replaces it; with sim, the best-scoring
-// similarity candidate replaces the start if it scores higher (ties: the consensus one).
+// similarity candidate replaces the start if it scores higher (ties: the consensus one), or always with sim_always.
 void Search::sim_start(Subproblem& sp, IScorer& sc) {
     const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size()), m = R + D;
     const auto t0 = Clock::now();
@@ -633,8 +718,9 @@ void Search::sim_start(Subproblem& sp, IScorer& sc) {
     }
     if (!sim_) return;
     ++sim_n_;
-    if (sim_ratio_) {
-        // the consensus candidates with 2+ units per side, then the similarity ones, all judged by the ratio
+    if (sim_ratio_ || sv_search_) {
+        // the consensus candidates with 2+ units per side, then the similarity ones, all judged by the ratio (sv_search:
+        // by satisfied - alpha violated at the alpha the bisection keeps; the log then shows satisfied - violated)
         std::vector<int8_t> all, sides;
         std::vector<int> kinds;
         cons_.make(sp, false, sc, pool_, nullptr, nullptr, std::numeric_limits<double>::quiet_NaN(), &all);
@@ -661,15 +747,43 @@ void Search::sim_start(Subproblem& sp, IScorer& sc) {
         const double nan = std::nan("");
         double src[SimilarityStarts::kSources];
         for (double& x : src) x = nan;
+        auto value = [&](size_t q) { return sv_search_ ? s1[q] : ratio(q); };
         size_t best = 0;
-        double bv = ratio(0), cons_best = ncons ? bv : nan;
+        double bv = value(0), cons_best = ncons ? bv : nan;
         for (size_t q = 0; q < count; ++q) {
-            const double v = q ? ratio(q) : bv;
+            const double v = q ? value(q) : bv;
             if (q < ncons) { if (v > cons_best) cons_best = v; }
             else
                 for (int b = 0; b < SimilarityStarts::kSources; ++b)
                     if ((kinds[q - ncons] >> b & 1) && (std::isnan(src[b]) || v > src[b])) src[b] = v;
             if (v > bv) { bv = v; best = q; }
+        }
+        if (sv_search_) {
+            // search_sv_alpha's bisection, the candidates compared exactly at each alpha (first best wins)
+            double lower = 0, upper = sv_max_;
+            bool found = false;
+            sp.sv_alpha = nan;
+            while (lower + 0.1 < upper) {
+                const double alpha = (lower + upper) / 2, K = 2 * alpha / (1 + alpha);
+                size_t b = 0;
+                double w = s0[0] - K * (s0[0] - s1[0]);
+                for (size_t q = 1; q < count; ++q) {
+                    const double x = s0[q] - K * (s0[q] - s1[q]);
+                    if (x > w) { w = x; b = q; }
+                }
+                const double T = s0[b] - s1[b];
+                if (w > 1e-9 * T && T > 0) {
+                    lower = alpha;
+                    found = true;
+                    best = b;
+                    sp.sv_alpha = alpha;
+                } else {
+                    upper = alpha;
+                    if (!found) best = b;              // none positive yet: the smallest alpha tried so far
+                }
+            }
+            if (!found) ++tqmc_unresolved_;
+            bv = s1[best];
         }
         const int8_t* bs = &all[best * m];
         sp.part_r.assign(bs, bs + R);
@@ -708,7 +822,7 @@ void Search::sim_start(Subproblem& sp, IScorer& sc) {
             if ((kinds[q] >> b & 1) && (std::isnan(src[b]) || scores[q] > src[b])) src[b] = scores[q];
     }
     const double tol = std::max(1e-6, 1e-9 * std::fabs(base));
-    const bool replaced = best >= 0 && scores[best] > base + tol;
+    const bool replaced = best >= 0 && (sim_always_ || scores[best] > base + tol);
     if (replaced) {
         const int8_t* s = &sides[static_cast<size_t>(best) * m];
         sp.part_r.assign(s, s + R);

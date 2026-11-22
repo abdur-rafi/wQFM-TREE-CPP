@@ -99,11 +99,26 @@ struct SearchOptions {
     const SimilarityStarts* sim = nullptr;
     bool no_fm = false;
     std::FILE* sim_log = nullptr;
+    // sim_always: the best-scoring similarity candidate (by the objective) is the initial bipartition even when it
+    // scores lower than the consensus one; FM then runs as usual (unless no_fm)
+    bool sim_always = false;
+    // sim_single: no consensus start and no candidates scored: the initial bipartition is SimilarityStarts::single
+    // (the longest internal branch of the units' neighbour-joining tree on dist); FM as usual (unless no_fm)
+    bool sim_single = false;
     // Experimental, with sim and no_fm: choose the split among the consensus candidates (2+ units per side) and
     // the similarity ones by a ratio instead of satisfied - violated; first best wins (consensus edges first).
     // 1 frac: F / T (= S / (S + V) for binary gene trees); 2 z: (2F - T) / sqrt(T); 3 tqmc: TREE-QMC's
     // (4S + 2V + 2D) / (2V + D) (tqmc_objective, alpha < 0). F, T as in Scorer::set_kappa.
     int sim_ratio = 0;
+    // Experimental: satisfied - alpha violated (kappa = 2 alpha / (1 + alpha)) with alpha chosen per subproblem by
+    // TREE-QMC's bisection: alpha in [0, sv_alpha_max] halved down to a width of 0.1, keeping the bipartition of the
+    // largest alpha whose objective is positive with 2+ units per side (with an exact optimiser: the largest S / V of
+    // any bipartition, capped at sv_alpha_max). Without sim, each alpha gets its own consensus start and FM
+    // (Search::search_sv_alpha); with sim and no_fm (simB), the consensus candidates with 2+ units per side and the
+    // similarity ones are compared at each alpha, without FM. Default objective otherwise; the subproblem log gets an
+    // alpha column.
+    bool sv_search = false;
+    double sv_alpha_max = 6;
 };
 
 struct SearchStats {
@@ -141,6 +156,7 @@ private:
     SpeciesTree recurse(Subproblem& sp, std::unique_ptr<IScorer> sc);
     bool fm_pass(Subproblem& sp, IScorer& sc, const Replay::Pass* rp, double alpha);
     bool search_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes);
+    bool search_sv_alpha(Subproblem& sp, IScorer& sc, double lower, double upper, size_t& passes);   // sv_search
     void best_start(Subproblem& sp, IScorer& sc, size_t& passes);   // init_exact, init_starts
     void sim_start(Subproblem& sp, IScorer& sc);                    // sim, no_fm
     std::unique_ptr<IScorer> acquire();
@@ -187,8 +203,10 @@ private:
     ConsensusPartitioner::AltOptions cons_alt_;
     std::atomic<long> consfm_{0}, consfm_better_{0};
     const SimilarityStarts* sim_ = nullptr;
-    bool no_fm_ = false;
+    bool no_fm_ = false, sim_always_ = false, sim_single_ = false;
     int sim_ratio_ = 0;
+    bool sv_search_ = false;
+    double sv_max_ = 6;
     std::FILE* sim_log_ = nullptr;
     std::atomic<long> sim_n_{0}, sim_better_{0};
     double t_setup_ = 0, t_initial_ = 0, t_fm_ = 0;

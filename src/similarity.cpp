@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -128,6 +129,45 @@ std::vector<int> mds_order(const std::vector<double>& d, int m) {
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int p, int q) { return x[p] < x[q]; });
     return order;
+}
+
+
+using Members = std::vector<std::vector<std::pair<int, double>>>;
+
+// the units' taxa and weights (summing to 1 per unit)
+Members unit_members(const Subproblem& sp, const DummyPool& pool, int n) {
+    const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size()), m = R + D;
+    Members mem(m);
+    std::vector<double> coeff(n, 0.0);
+    for (int i = 0; i < R; ++i) mem[i] = {{sp.reals[i], 1.0}};
+    for (int j = 0; j < D; ++j) {
+        pool.coeffs(sp.dummies[j], 1.0, coeff);
+        double tot = 0;
+        for (int t : pool[sp.dummies[j]].flat) { mem[R + j].emplace_back(t, 1.0 / coeff[t]); tot += 1.0 / coeff[t]; }
+        for (auto& [t, w] : mem[R + j]) w /= tot;
+    }
+    return mem;
+}
+
+// the unit matrix: the taxon entries of M (n x n) averaged with the units' weights
+std::vector<double> unit_avg(const Members& mem, const std::vector<double>& M, int n) {
+    const int m = static_cast<int>(mem.size());
+    std::vector<double> T(static_cast<size_t>(m) * n, 0.0), U(static_cast<size_t>(m) * m, 0.0);
+    for (int p = 0; p < m; ++p) {
+        double* tp = &T[static_cast<size_t>(p) * n];
+        for (const auto& [a, w] : mem[p]) {
+            const double* row = &M[static_cast<size_t>(a) * n];
+            for (int b = 0; b < n; ++b) tp[b] += w * row[b];
+        }
+    }
+    for (int p = 0; p < m; ++p)
+        for (int q = p + 1; q < m; ++q) {
+            double s = 0;
+            const double* tp = &T[static_cast<size_t>(p) * n];
+            for (const auto& [b, w] : mem[q]) s += w * tp[b];
+            U[static_cast<size_t>(p) * m + q] = U[static_cast<size_t>(q) * m + p] = s;
+        }
+    return U;
 }
 
 }  // namespace
@@ -286,34 +326,8 @@ void SimilarityStarts::candidates(const Subproblem& sp, const DummyPool& pool, c
     sides.clear();
     kinds.clear();
     if (m < 4) return;
-    // the units' taxa and weights (summing to 1 per unit)
-    std::vector<std::vector<std::pair<int, double>>> mem(m);
-    std::vector<double> coeff(n, 0.0);
-    for (int i = 0; i < R; ++i) mem[i] = {{sp.reals[i], 1.0}};
-    for (int j = 0; j < D; ++j) {
-        pool.coeffs(sp.dummies[j], 1.0, coeff);
-        double tot = 0;
-        for (int t : pool[sp.dummies[j]].flat) { mem[R + j].emplace_back(t, 1.0 / coeff[t]); tot += 1.0 / coeff[t]; }
-        for (auto& [t, w] : mem[R + j]) w /= tot;
-    }
-    auto unit_matrix = [&](const std::vector<double>& M) {
-        std::vector<double> T(static_cast<size_t>(m) * n, 0.0), U(static_cast<size_t>(m) * m, 0.0);
-        for (int p = 0; p < m; ++p) {
-            double* tp = &T[static_cast<size_t>(p) * n];
-            for (const auto& [a, w] : mem[p]) {
-                const double* row = &M[static_cast<size_t>(a) * n];
-                for (int b = 0; b < n; ++b) tp[b] += w * row[b];
-            }
-        }
-        for (int p = 0; p < m; ++p)
-            for (int q = p + 1; q < m; ++q) {
-                double s = 0;
-                const double* tp = &T[static_cast<size_t>(p) * n];
-                for (const auto& [b, w] : mem[q]) s += w * tp[b];
-                U[static_cast<size_t>(p) * m + q] = U[static_cast<size_t>(q) * m + p] = s;
-            }
-        return U;
-    };
+    const auto mem = unit_members(sp, pool, n);
+    auto unit_matrix = [&](const std::vector<double>& M) { return unit_avg(mem, M, n); };
 
     std::unordered_map<std::string, int> index;   // normalised bipartition -> candidate
     std::vector<int8_t> side(m);
@@ -357,6 +371,67 @@ void SimilarityStarts::candidates(const Subproblem& sp, const DummyPool& pool, c
             add(GENE);
         }
     }
+}
+
+bool SimilarityStarts::nj_longest(std::vector<double> d, int m, std::vector<int8_t>& side, double* length) {
+    if (m < 4) return false;
+    std::vector<std::vector<int>> members(m);
+    for (int i = 0; i < m; ++i) members[i] = {i};
+    std::vector<int> act(m);
+    std::iota(act.begin(), act.end(), 0);
+    std::vector<double> r(m, 0.0);
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < m; ++j) r[i] += d[static_cast<size_t>(i) * m + j];
+    double best = -std::numeric_limits<double>::infinity();
+    std::vector<int> best_c;
+    auto consider = [&](const std::vector<int>& c, double len) {   // the branch above cluster c
+        const int s = static_cast<int>(c.size());
+        if (s >= 2 && s <= m - 2 && len > best) { best = len; best_c = c; }
+    };
+    while (act.size() > 3) {
+        const double a = static_cast<double>(act.size());
+        int bi = -1, bj = -1;
+        double bq = 0;
+        for (size_t x = 0; x < act.size(); ++x)
+            for (size_t y = x + 1; y < act.size(); ++y) {
+                const int i = act[x], j = act[y];
+                const double q = (a - 2) * d[static_cast<size_t>(i) * m + j] - r[i] - r[j];
+                if (bi < 0 || q < bq) { bq = q; bi = i; bj = j; }
+            }
+        const double dij = d[static_cast<size_t>(bi) * m + bj];
+        const double li = dij / 2 + (r[bi] - r[bj]) / (2 * (a - 2));   // from bi and bj to the new node
+        consider(members[bi], li);
+        consider(members[bj], dij - li);
+        double ri = 0;
+        for (int k : act) {
+            if (k == bi || k == bj) continue;
+            const double dik = d[static_cast<size_t>(bi) * m + k], djk = d[static_cast<size_t>(bj) * m + k];
+            const double nd = (dik + djk - dij) / 2;
+            r[k] += nd - dik - djk;
+            ri += nd;
+            d[static_cast<size_t>(bi) * m + k] = d[static_cast<size_t>(k) * m + bi] = nd;
+        }
+        r[bi] = ri;
+        members[bi].insert(members[bi].end(), members[bj].begin(), members[bj].end());
+        act.erase(std::find(act.begin(), act.end(), bj));
+    }
+    const int x = act[0], y = act[1], z = act[2];
+    const double dxy = d[static_cast<size_t>(x) * m + y], dxz = d[static_cast<size_t>(x) * m + z], dyz = d[static_cast<size_t>(y) * m + z];
+    consider(members[x], (dxy + dxz - dyz) / 2);
+    consider(members[y], (dxy + dyz - dxz) / 2);
+    consider(members[z], (dxz + dyz - dxy) / 2);
+    if (best_c.empty()) return false;
+    side.assign(m, 0);
+    for (int u : best_c) side[u] = 1;
+    if (side[0]) for (int8_t& v : side) v = static_cast<int8_t>(v ^ 1);
+    if (length) *length = best;
+    return true;
+}
+
+bool SimilarityStarts::single(const Subproblem& sp, const DummyPool& pool, std::vector<int8_t>& side) const {
+    const int m = static_cast<int>(sp.reals.size() + sp.dummies.size());
+    if (m < 4 || dist_.empty()) return false;
+    return nj_longest(unit_avg(unit_members(sp, pool, n_), dist_, n_), m, side);
 }
 
 void SimilarityStarts::gene_splits(const SubForest& sf, int R, int D, size_t max, std::vector<int8_t>& sides,

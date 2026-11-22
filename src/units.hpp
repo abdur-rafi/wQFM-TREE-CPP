@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -83,6 +84,7 @@ struct Subproblem {
     std::vector<int> dummies;        // DummyPool ids
     std::vector<int8_t> part_r;      // partition (0/1) of each real taxon
     std::vector<int8_t> part_d;      // partition of each dummy taxon
+    double sv_alpha = std::numeric_limits<double>::quiet_NaN();   // --sv-alpha-search: the alpha kept (NaN: none)
 
     int size() const { return static_cast<int>(reals.size() + dummies.size()); }
 };

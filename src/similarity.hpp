@@ -54,6 +54,14 @@ public:
     // The distinct bipartitions with 2+ units per side of the gene trees of a subproblem forest (R real and D
     // dummy units), the most frequent first (ties: the first seen), at most max of them: sides (R + D each, unit 0
     // on side 0) and the number of gene trees with each.
+    // One bipartition of sp, without scoring (--sim-single): the split on the longest internal branch of the
+    // neighbour-joining tree of the units' dist matrix (ties: the first found). false if m < 4 or no dist matrix.
+    bool single(const Subproblem& sp, const DummyPool& pool, std::vector<int8_t>& side) const;
+    // Neighbour joining with branch lengths on an m x m dissimilarity matrix: the side of its longest internal
+    // branch (one flag per unit, unit 0 on side 0; ties: the first found, joins in order, then the last three
+    // nodes) and that branch's length. false if m < 4.
+    static bool nj_longest(std::vector<double> d, int m, std::vector<int8_t>& side, double* length = nullptr);
+
     static void gene_splits(const SubForest& sf, int R, int D, size_t max, std::vector<int8_t>& sides,
                             std::vector<int>& counts);
 
