@@ -37,10 +37,13 @@ build/gainsweep: prototype/gainsweep.cpp
 java:
 	tools/build_java.sh $(WQFM_TREE_DIR)
 
+gdl-java:
+	tools/gdl/build_java_gdl.sh
+
 check: all java
 	tools/check.sh
 
 clean:
 	rm -rf build
 
-.PHONY: all java check clean
+.PHONY: all java gdl-java check clean
