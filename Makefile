@@ -9,10 +9,10 @@ else
 endif
 WQFM_TREE_DIR ?= ..
 
-LIB_SRC := src/newick.cpp src/forest.cpp src/scorer.cpp src/consensus.cpp src/trace.cpp src/wqfm.cpp src/thread_pool.cpp src/greedy.cpp src/qscore.cpp src/wscorer.cpp src/qfm.cpp src/exact.cpp
+LIB_SRC := src/newick.cpp src/forest.cpp src/scorer.cpp src/consensus.cpp src/trace.cpp src/wqfm.cpp src/thread_pool.cpp src/greedy.cpp src/qscore.cpp src/wscorer.cpp src/qfm.cpp src/exact.cpp src/gdl_prep.cpp
 HEADERS := $(wildcard src/*.hpp)
 
-all: build/wqfm-tree build/qscore build/brute_check build/bench_scorer build/gainsweep
+all: build/wqfm-tree build/qscore build/brute_check build/bench_scorer build/gainsweep build/gdl_prep_check
 
 build/wqfm-tree: $(LIB_SRC) src/main.cpp $(HEADERS)
 	@mkdir -p build
@@ -29,6 +29,10 @@ build/brute_check: $(LIB_SRC) tests/brute_check.cpp $(HEADERS)
 build/bench_scorer: $(LIB_SRC) tests/bench_scorer.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(NATIVE) -Isrc -o $@ $(LIB_SRC) tests/bench_scorer.cpp
+
+build/gdl_prep_check: $(LIB_SRC) tests/gdl_prep_check.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $(NATIVE) -Isrc -o $@ $(LIB_SRC) tests/gdl_prep_check.cpp
 
 build/gainsweep: prototype/gainsweep.cpp
 	@mkdir -p build

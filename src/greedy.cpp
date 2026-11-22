@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -97,23 +98,10 @@ std::string greedy_consensus_newick(const Forest& f, const Taxa& taxa) {
     for (const Key& k : order) ranked.push_back(&splits.at(k));
     std::stable_sort(ranked.begin(), ranked.end(), [](const SplitInfo* x, const SplitInfo* y) { return x->count > y->count; });
 
-    // consensus tree rooted where taxon 0 attaches: leaf node t = taxon t (t >= 1), node n = root
-    std::vector<int> parent(n + 1, n), csize(n + 1, 1);
-    std::vector<std::vector<int>> kids(n + 1);
-    parent[n] = -1;
-    csize[n] = n - 1;
-    for (int t = 1; t < n; ++t) kids[n].push_back(t);
-
-    // nodes: n leaves/root slots plus at most n - 3 accepted splits
-    const size_t max_nodes = 2 * static_cast<size_t>(n);
-    parent.reserve(max_nodes);
-    csize.reserve(max_nodes);
-    kids.reserve(max_nodes);
-    std::vector<int> clade, stamp(max_nodes, 0), pos(max_nodes, -1), cnt(max_nodes, 0), path, touched, stack;
+    std::vector<int> stack;
     std::vector<char> in_clade(n, 0);
-    int tag = 0, accepted = 0;
-    for (const SplitInfo* sp : ranked) {
-        if (accepted == n - 3) break;                      // fully resolved
+    auto next_clade = [&](int r, std::vector<int>& clade) {
+        const SplitInfo* sp = ranked[r];
         // taxa of the split (the side without taxon 0)
         clade.clear();
         stack.assign(1, sp->node);
@@ -130,6 +118,31 @@ std::string greedy_consensus_newick(const Forest& f, const Taxa& taxa) {
             for (int t : clade) in_clade[t] = 0;
             clade.swap(comp);
         }
+        return true;
+    };
+    return greedy_consensus_from_clades(n, static_cast<int>(ranked.size()), next_clade, taxa);
+}
+
+std::string greedy_consensus_from_clades(int n, int ranked_count,
+                                        const std::function<bool(int, std::vector<int>&)>& next_clade,
+                                        const Taxa& taxa) {
+    // consensus tree rooted where taxon 0 attaches: leaf node t = taxon t (t >= 1), node n = root
+    std::vector<int> parent(n + 1, n), csize(n + 1, 1);
+    std::vector<std::vector<int>> kids(n + 1);
+    parent[n] = -1;
+    csize[n] = n - 1;
+    for (int t = 1; t < n; ++t) kids[n].push_back(t);
+
+    // nodes: n leaves/root slots plus at most n - 3 accepted splits
+    const size_t max_nodes = 2 * static_cast<size_t>(n);
+    parent.reserve(max_nodes);
+    csize.reserve(max_nodes);
+    kids.reserve(max_nodes);
+    std::vector<int> clade, stamp(max_nodes, 0), pos(max_nodes, -1), cnt(max_nodes, 0), path, touched;
+    int tag = 0, accepted = 0;
+    for (int r = 0; r < ranked_count; ++r) {
+        if (accepted == n - 3) break;                      // fully resolved
+        if (!next_clade(r, clade)) continue;
         // lowest common ancestor of the clade in the current consensus tree
         ++tag;
         path.clear();

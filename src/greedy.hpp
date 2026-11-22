@@ -37,4 +37,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// The tree-building half of the greedy consensus, shared with the GDL mode (greedy_consensus_family):
+// next_clade(r, clade) fills the r-th ranked split's side without taxon 0 (taxon ids), or returns false to skip
+// it. Splits are tried in that order, each kept if compatible with all kept ones, until the tree is resolved.
+std::string greedy_consensus_from_clades(int n, int ranked_count,
+                                        const std::function<bool(int, std::vector<int>&)>& next_clade,
+                                        const Taxa& taxa);
+
 }  // namespace wqfm
