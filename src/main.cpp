@@ -71,7 +71,9 @@
 //                 supports s on the path between a quartet's anchors, by exp(-total pendant length), or
 //                 both; --support-scale MIN MAX rescales supports from [MIN, MAX] (default: 0..1, or
 //                 0..100 if any support exceeds 1); --length-scale C weights by exp(-C * length),
-//                 --support-power P by 1 - prod((1 - s)^P) (default 1 for both)
+//                 --support-power P by 1 - prod((1 - s)^P) (default 1 for both). A branch without support
+//                 counts as support D with --support-default D, on the input's scale (as weighted ASTRAL's
+//                 -d; default MIN, i.e. 0: as if the branch were contracted)
 
 #include <cctype>
 #include <cmath>
@@ -150,7 +152,7 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
                          "                 [-t threads (default 1)] [--relative-eps] [--fm-patience K] [--fm-keep-flips] [--resolve-polytomies] [--taxa-order <file>] [--trace <file>]\n"
                          "                 [--replay <java trace>] [--no-compress] [--quiet] [--progress <seconds, default 10>]\n"
                          "                 [--subproblem-log <file>] [--weight support|length|hybrid] [--support-scale MIN MAX]\n"
-                         "                 [--length-scale C] [--support-power P]\n"
+                         "                 [--length-scale C] [--support-power P] [--support-default D]\n"
                          "                 [--init-exact U] [--init-local L] [--init-verify V] [--init-small N] [--init-randoms N]\n"
                          "                 [--init-kicks N] [--init-starts R] [--init-seed S] [--exact-log <file>] [--exact-no-fm]\n"
                          "                 [--cons-fm N] [--cons-dummy LO,HI] [--cons-dummy-max A] [--cons-collapse F]\n"
@@ -169,6 +171,7 @@ int main(int argc, char** argv) {
     bool quiet = false, resolve = false;
     double support_max = -1;                     // --support-scale MAX; < 0: from the data
     double length_scale = 1, support_power = 1;  // --length-scale, --support-power
+    double support_default = std::nan("");       // --support-default; NaN: MIN
     bool quartet_mode = false;                   // --quartets
     bool cons_dummy = false;                     // --cons-dummy given
     double cons_collapse = 0;                    // --cons-collapse
@@ -215,6 +218,7 @@ int main(int argc, char** argv) {
         else if (arg == "--support-scale") { opt.support_min = std::atof(value().c_str()); support_max = std::atof(value().c_str()); }
         else if (arg == "--length-scale") length_scale = std::atof(value().c_str());
         else if (arg == "--support-power") support_power = std::atof(value().c_str());
+        else if (arg == "--support-default") support_default = std::atof(value().c_str());
         else if (arg == "--init-exact") opt.init_exact = std::atoi(value().c_str());
         else if (arg == "--init-starts") opt.init_starts = std::atoi(value().c_str());
         else if (arg == "--init-local") opt.init_local = std::atoi(value().c_str());
@@ -331,8 +335,17 @@ int main(int argc, char** argv) {
             }
             if (support_max < 0) support_max = smax > 1 ? 100 : 1;
             opt.support_max = support_max;
+            if (!(opt.support_max > opt.support_min)) throw std::runtime_error("--support-scale: MAX must exceed MIN");
+            const double sdef = std::isnan(support_default) ? opt.support_min : support_default;
+            opt.support_missing = std::min(1.0, std::max(0.0, (sdef - opt.support_min) / (opt.support_max - opt.support_min)));
+            if (support_power != 1.0) opt.support_missing = 1.0 - std::pow(1.0 - opt.support_missing, support_power);
             log(std::to_string(with) + " of " + std::to_string(internal) + " internal branches have supports (max " +
-                std::to_string(smax) + "); rescaling from [" + std::to_string(opt.support_min) + ", " + std::to_string(opt.support_max) + "]");
+                std::to_string(smax) + "); rescaling from [" + std::to_string(opt.support_min) + ", " + std::to_string(opt.support_max) +
+                "]; a branch without support counts as " + std::to_string(opt.support_missing));
+            if (with == 0 && internal > 0 && opt.support_missing == 0)
+                throw std::runtime_error("--weight " + std::string(opt.weighting == 1 ? "support" : "hybrid") +
+                                         ": no internal branch has a support, so every quartet would weigh 0 (a branch without"
+                                         " support counts as --support-default, MIN by default)");
             if (support_power != 1.0) {                // on the data, so that everything built from it sees the same values
                 for (double& s : forest.supp) {
                     if (std::isnan(s)) continue;

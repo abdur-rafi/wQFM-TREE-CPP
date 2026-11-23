@@ -61,9 +61,10 @@ struct SearchOptions {
     // the search over alpha in [0, 3) (TREE-QMC lowers alpha below 3 where no cut is positive) and keeps the
     // FM bipartition if no alpha qualifies
     bool fm_skip_weak = false, weak_alpha = false;
-    // weighted quartets (WScorer): 0 off, 1 support, 2 length, 3 both; supports rescaled from [smin, smax]
+    // weighted quartets (WScorer): 0 off, 1 support, 2 length, 3 both; supports rescaled from [smin, smax];
+    // support_missing: the rescaled support of a branch without one
     int weighting = 0;
-    double support_min = 0, support_max = 1;
+    double support_min = 0, support_max = 1, support_missing = 0;
     // Experimental, the limit of the initial bipartition (default objective only). After the usual initial
     // bipartition and FM, a subproblem of m units looks for a higher-scoring bipartition, which replaces FM's
     // result only if it scores higher (Search::best_start):
@@ -155,7 +156,7 @@ private:
     bool fm_skip_weak_ = false, weak_alpha_ = false;
     int side0_units(IScorer& sc) const;
     int weighting_ = 0;
-    double smin_ = 0, smax_ = 1;
+    double smin_ = 0, smax_ = 1, smissing_ = 0;
     // alpha: tqmc_objective's (the search passes each one it tries; otherwise fm_alpha_), NaN: the default objective
     double objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd, double alpha);
     double objective_value(IScorer& sc, double alpha);

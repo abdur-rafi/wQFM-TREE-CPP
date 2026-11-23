@@ -61,8 +61,9 @@ void WScorer::build() {
     // first child's branch, the second child's branch carries none (the lengths add up anyway)
     ef_.assign(N, 1.0);
     df_.assign(N, 0.0);
-    auto sfactor = [&](double s) {                 // 1 - rescaled support; a branch without support: 0
-        if (!opt_.support || std::isnan(s)) return 0.0;
+    auto sfactor = [&](double s) {                 // 1 - rescaled support; a branch without support: 1 - smissing
+        if (!opt_.support) return 0.0;
+        if (std::isnan(s)) return 1.0 - opt_.smissing;
         const double t = std::min(1.0, std::max(0.0, (s - opt_.smin) / (opt_.smax - opt_.smin)));
         return 1.0 - t;
     };

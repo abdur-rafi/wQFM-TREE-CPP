@@ -15,8 +15,8 @@ namespace wqfm {
 // quartets with two units on each side and no two taxa under one dummy taxon) with every resolved
 // quartet weighted as in weighted ASTRAL: by 1 - prod(1 - s_e) over the branches e between its two
 // anchor nodes (support weighting), by exp(-L) with L the total length of the four paths from its
-// taxa to their anchors (length weighting), or by both. A branch without support counts as fully
-// supported, a branch without length as length 0. The real taxa under a dummy taxon keep their Eq. 1
+// taxa to their anchors (length weighting), or by both. A branch without support counts as support
+// Options::smissing (0 by default, as in weighted ASTRAL), a branch without length as length 0. The real taxa under a dummy taxon keep their Eq. 1
 // weights, and the forest is the compressed one of Scorer (built in its forest-only mode).
 //
 // Every resolved quartet is counted once, at the lowest common ancestor m of its two anchor nodes.
@@ -48,6 +48,7 @@ public:
     struct Options {
         bool support = false, length = false;
         double smin = 0, smax = 1;   // supports are rescaled to (s - smin) / (smax - smin), clipped to [0, 1]
+        double smissing = 0;         // the (rescaled) support of a branch without one, in [0, 1]
     };
     WScorer(const Forest& f, bool compress, const Options& o);
 
