@@ -27,10 +27,16 @@ std::unordered_map<std::string, std::string> read_species_table(const std::strin
 
 // A rooted multi-copy gene-family tree with children in Newick (left-to-right) order, as treeswift and DendroPy
 // keep them. Nodes can be detached while editing; `root` and the parent/children links define the tree.
+//
+// Branch supports follow their branches through every edit, so the unrooted tree keeps its supports: rerooting
+// moves them along the reversed path (treeswift's reroot with branch_support), the two branches at a two-child
+// root are one branch of the unrooted tree (same_branch_support), and suppressing a single-child node joins two
+// branches into one (path_support). A branch added by polytomy resolution has none.
 struct FamilyTree {
     std::vector<int> parent;                   // -1: the root, or a detached node
     std::vector<std::vector<int>> children;
     std::vector<int> species;                  // a leaf's species id, -1 for internal nodes
+    std::vector<double> support;               // of the branch to the parent; NaN: none (always at leaves and the root)
     int root = -1;
 
     int add(int sp = -1);
@@ -39,10 +45,17 @@ struct FamilyTree {
     std::vector<int> postorder() const;        // left to right (treeswift traverse_postorder)
 };
 
+// Supports (in [0, 1], NaN: none) of a path of two branches joined into one: 1 - (1 - a)(1 - b), a missing support
+// counting as 0; NaN if both are missing.
+double path_support(double a, double b);
+// ... and of the two halves of one branch (the two branches at a two-child root): the larger; NaN if both are missing.
+double same_branch_support(double a, double b);
+
 // Species ids in the Java order: numeric if every label is an integer, else lexicographic.
 Taxa java_species_order(std::vector<std::string> labels);
 
-// The tree with leaves mapped to species ids (labels must be in `species`). Single-child nodes are suppressed.
+// The tree with leaves mapped to species ids (labels must be in `species`), and the supports of internal branches
+// (combined by path_support where a single-child node is suppressed; the root's label is ignored).
 FamilyTree family_tree(const ParsedTree& p, const SpeciesMap& map, const Taxa& species);
 
 // DendroPy's resolve_polytomies(rng=None) on a force-rooted tree: for every node with more than two children
@@ -69,7 +82,8 @@ std::vector<FamilyTree> disco_decompose(const FamilyTree& t, const std::vector<c
 // seen, in tree order and postorder) and added greedily (greedy_consensus_from_clades).
 std::string greedy_consensus_family(const std::vector<FamilyTree>& trees, int n, const Taxa& species);
 
-std::string newick(const FamilyTree& t, const Taxa& species);
+// supports: also write the supports of internal branches (as %.6g), where present.
+std::string newick(const FamilyTree& t, const Taxa& species, bool supports = false);
 
 // Canonical text of a rooted multi-copy tree (children sorted), for comparing topologies.
 std::string canonical(const FamilyTree& t, const Taxa& species);

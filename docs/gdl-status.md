@@ -63,3 +63,41 @@ Optimizations so far:
 - **Gains use closed forms**: a moved unit changes only a few of the pair weights F, W and L (as Java's `transferRealTaxon` and `transferDummyTaxon` do). This cut FM time by about 25%.
 
 Merging tripartitions that the score cannot tell apart would gain little. In the first 60 SIM200 subproblems only 9% of them are mergeable, even after identifying components by their real units, because the locus-aware dummy weights differ.
+
+## Experimental: anchor-branch support weighting
+
+`--weight support` in GDL mode weights each SQ class by the supports of the branches from its anchor (a speciation node u) to the children on its quartet's internal path:
+
+- a class with its pair in one child part weighs s, the support of the branch to that child;
+- a class with a pair on both child sides weighs 1 − (1 − s0)(1 − s1); at the root the two branches are one branch, so it weighs s;
+- a branch without support counts as 0.
+
+Every member gene quartet of the class has these branches on its internal path, so the weight is a lower bound of the weighted-ASTRAL support weight 1 − Π(1 − s) over the whole path. The score stays linear in three weights per tripartition, so equal tripartitions still merge and the scorer keeps its speed.
+
+Branch supports now survive preprocessing: parsing, polytomy resolution, DISCO rerooting (supports move with their branches) and unifurcation suppression. `tests/gdl_brute_check.cpp` checks this on random trees, and on SIM200 all 250,752 supported branches of 1,000 FastTree gene-family trees came through unchanged. The weighted scorer passes the same brute-force checks, with class weights taken from each enumerated quartet's own path, and it equals the unweighted scorer when every support is 1.
+
+On the 199 SIM200 replicates of the weighting test (`experiments/gdl-weighted`, 1,000 FastTree gene-family trees each), mean RF to the true species tree:
+
+| condition | GDL | GDL, anchor-branch weights | DISCO + wQFM-TREE-C | DISCO + support | DISCO + hybrid |
+|---|---|---|---|---|---|
+| dup0_ILS25 | 3.43 | 3.41 | 3.43 | 2.85 | 2.50 |
+| dup0_ILS70 | 6.59 | 6.67 | 6.59 | 6.41 | 5.91 |
+| dup0.25_loss0.1 | 4.72 | 4.32 | 4.75 | 4.24 | 3.71 |
+| dup0.25_loss1 | 4.92 | 5.00 | 5.10 | 4.86 | 4.65 |
+| dup1_ILS25 | 2.55 | 2.37 | 2.63 | 2.30 | 2.25 |
+| dup1_loss0.1 | 4.09 | 3.76 | 4.17 | 3.99 | 3.89 |
+| dup1_loss1 | 5.53 | 5.10 | 6.29 | 5.43 | 5.30 |
+| dup3_ILS25 | 2.45 | 2.10 | 2.50 | 2.32 | 1.94 |
+| dup3_loss0.1 | 3.51 | 3.36 | 4.24 | 4.07 | 4.07 |
+| dup3_loss1 | 4.14 | 4.02 | 4.92 | 4.37 | 4.62 |
+| all | 4.19 | 4.00 | 4.46 | 4.08 | 3.88 |
+
+How the anchor-branch weights compare, as better / tied / worse replicates (sign-test p):
+
+| against | better / tied / worse | p |
+|---|---|---|
+| unweighted GDL mode | 85 / 62 / 52 | 0.006 |
+| DISCO + support | 80 / 57 / 62 | 0.15 |
+| DISCO + hybrid | 73 / 45 / 81 | 0.57 |
+
+The anchor-branch weights help where there are duplications, and they are the best method at dup1 and dup3 with losses. Without duplications they change nothing (3.41 against 3.43), while full-path weighting of the same trees reaches 2.85 with supports and 2.50 with the hybrid weights. So the deeper branches of each quartet's path matter. Full class-mean weighting is the next step: every member gene quartet weighted over its whole path, the class weighing the mean over its members.

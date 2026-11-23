@@ -87,6 +87,7 @@ build/wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [-t <threads>]
 build/wqfm-tree -i <gene-family trees> -o <output> [--mode gdl] [--species-delim C] [-a <gene species map>]
                 [-t <threads>] [-c <consensus tree>] [--write-consensus <file>]
                 [--write-rooted <file>] [--write-decomposed <file>]
+                [--weight support [--support-scale MIN MAX]]   # experimental: anchor-branch support weighting
 
 # wQFM (2020) instead: weighted quartets ("((a,b),(c,d)); w" lines), or gene trees (embedded quartets)
 build/wqfm-tree --quartets -i <weighted quartets | gene trees> -o <output> [-t <threads>]

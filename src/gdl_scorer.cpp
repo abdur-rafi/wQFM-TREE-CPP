@@ -1,6 +1,7 @@
 #include "gdl_scorer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -68,6 +69,27 @@ inline void sat_vio(const Pairs& x, double& sat, double& vio) {
     vio = x.L[0] * x.L[1] + x.L[0] * (x.W0[1] + x.W1[1]) + x.L[1] * (x.W0[0] + x.W1[0]);
 }
 
+// ... by class type (GdlData::wt): 0 a pair on both child sides, 1 the pair in c0, 2 the pair in c1. A violated
+// quartet pairs a c0-c1 pair (L) with a c0-c1 pair (type 0), a c0-k pair (type 1) or a c1-k pair (type 2).
+inline void sat_vio3(const Pairs& x, double sat[3], double vio[3]) {
+    sat[0] = x.F0[0] * x.F1[1] + x.F0[1] * x.F1[0];
+    sat[1] = x.F0[0] * x.W1[1] + x.F0[1] * x.W1[0];
+    sat[2] = x.F1[0] * x.W0[1] + x.F1[1] * x.W0[0];
+    vio[0] = x.L[0] * x.L[1];
+    vio[1] = x.L[0] * x.W0[1] + x.L[1] * x.W0[0];
+    vio[2] = x.L[0] * x.W1[1] + x.L[1] * x.W1[0];
+}
+
+// ks sat - kv vio with the type weights w, and its change to (sat2, vio2)
+inline double typed(const double* w, const double* sat, const double* vio, double ks, double kv) {
+    return w[0] * (ks * sat[0] - kv * vio[0]) + w[1] * (ks * sat[1] - kv * vio[1]) + w[2] * (ks * sat[2] - kv * vio[2]);
+}
+inline double typed_delta(const double* w, const double* sat, const double* vio, const double* sat2, const double* vio2,
+                          double ks, double kv) {
+    return w[0] * (ks * (sat2[0] - sat[0]) - kv * (vio2[0] - vio[0])) + w[1] * (ks * (sat2[1] - sat[1]) - kv * (vio2[1] - vio[1])) +
+           w[2] * (ks * (sat2[2] - sat[2]) - kv * (vio2[2] - vio[2]));
+}
+
 // The pair weights after moving one real unit of part q (0, 1: child parts; 2: parent side) from side p to the
 // other (NumSatSQBin2.transferRealTaxon)
 inline Pairs move_real(Pairs x, const Sums& s, int q, int p) {
@@ -100,7 +122,8 @@ inline Pairs move_dummy(Pairs x, const Sums& s, const double* w, int p) {
 
 }  // namespace
 
-GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n) {
+GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n,
+                       bool support_weights) {
     GdlData d;
     d.n = n;
     d.k = static_cast<int>(trees.size());
@@ -215,8 +238,25 @@ GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<s
                 d.a1.push_back(ak.c1);
                 d.ak.push_back(ak.k);
                 d.mult.push_back(0);
+                if (support_weights) d.wt.insert(d.wt.end(), 3, 0.0);
             }
             d.mult[ai->second] += 1;
+            if (support_weights) {
+                auto sup = [&](int x) { const double s = t.support[x]; return std::isnan(s) ? 0.0 : std::min(1.0, std::max(0.0, s)); };
+                double sa, sb, both;
+                if (v == t.root) {                         // the root's two branches are one branch
+                    const double s = same_branch_support(t.support[a], t.support[b]);
+                    sa = sb = both = std::isnan(s) ? 0.0 : std::min(1.0, std::max(0.0, s));
+                } else {
+                    sa = sup(a);
+                    sb = sup(b);
+                    both = 1.0 - (1.0 - sa) * (1.0 - sb);
+                }
+                double* w = d.wt.data() + static_cast<size_t>(ai->second) * 3;
+                w[0] += both;
+                w[1] += comp[a] <= comp[b] ? sa : sb;     // c0 is the child with the smaller component id
+                w[2] += comp[a] <= comp[b] ? sb : sa;
+            }
         }
     }
     for (const auto& ch : kids) {
@@ -400,7 +440,8 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
                 if (!topseen[t]) { topseen[t] = 1; tops.push_back(t); }
             }
             const int units = reals_in + static_cast<int>(tops.size());
-            if (units >= 4) {
+            const double* aw = d_.wt.empty() ? nullptr : d_.wt.data() + static_cast<size_t>(u) * 3;
+            if (units >= 4 && (!aw || aw[0] > 0 || aw[1] > 0 || aw[2] > 0)) {
                 // weight of a present direct real of v: 1 / (product of sz from its top dummy down to v)
                 auto weight = [&](int v) {
                     int x = v;
@@ -425,7 +466,7 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
                 for (int t : tops)
                     wts.push_back({t, {wsum[static_cast<size_t>(t) * 3], wsum[static_cast<size_t>(t) * 3 + 1], wsum[static_cast<size_t>(t) * 3 + 2]}});
                 const double tu = units;
-                c_scale[c] += d_.mult[u] * tu * tu * tu * tu / 24;
+                c_scale[c] += (aw ? std::max({aw[0], aw[1], aw[2]}) : d_.mult[u]) * tu * tu * tu * tu / 24;
             }
             for (int v : touched) {
                 direct[v] = 0;
@@ -576,6 +617,7 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
     std::vector<double> c_score(chunks, 0.0);
     std::vector<double> c_dg(want_gains ? static_cast<size_t>(chunks) * Dm : 0, 0.0);
     const double ks = 2 - kappa_, kv = kappa_;
+    const bool weighted = !d_.wt.empty();
     auto work = [&](int c, int) {
         const int lo = static_cast<int>(static_cast<long>(A) * c / chunks), hi = static_cast<int>(static_cast<long>(A) * (c + 1) / chunks);
         double acc = 0;
@@ -603,6 +645,28 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
                 s.P01[p] += x.w[0] * x.w[1];
             }
             const Pairs base = pairs(s);
+            if (weighted) {                                // the same, with the class-type weights
+                const double* w = d_.wt.data() + static_cast<size_t>(u) * 3;
+                double sat[3], vio[3], s2[3], v2[3];
+                sat_vio3(base, sat, vio);
+                acc += typed(w, sat, vio, ks, kv);
+                if (!want_gains) continue;
+                double* del = delta_.data() + static_cast<size_t>(a) * 6;
+                for (int q = 0; q < 3; ++q) {
+                    if (lp[q] < 0) continue;
+                    for (int p = 0; p < 2; ++p) {
+                        if (rc_[static_cast<size_t>(lp[q]) * 2 + p] == 0) continue;
+                        sat_vio3(move_real(base, s, q, p), s2, v2);
+                        del[q * 2 + p] = typed_delta(w, sat, vio, s2, v2, ks, kv);
+                    }
+                }
+                for (int e = woff_[a]; e < woff_[a + 1]; ++e) {
+                    const Weights& x = wts_[e];
+                    sat_vio3(move_dummy(base, s, x.w, pd_[x.j]), s2, v2);
+                    dg[x.j] += typed_delta(w, sat, vio, s2, v2, ks, kv);
+                }
+                continue;
+            }
             double sat, vio;
             sat_vio(base, sat, vio);
             const double f = d_.mult[u];

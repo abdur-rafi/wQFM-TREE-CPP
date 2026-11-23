@@ -71,7 +71,10 @@
 //                 supports s on the path between a quartet's anchors, by exp(-total pendant length), or
 //                 both; --support-scale MIN MAX rescales supports from [MIN, MAX] (default: 0..1, or
 //                 0..100 if any support exceeds 1); --length-scale C weights by exp(-C * length),
-//                 --support-power P by 1 - prod((1 - s)^P) (default 1 for both)
+//                 --support-power P by 1 - prod((1 - s)^P) (default 1 for both). In GDL mode only
+//                 --weight support, as experimental anchor-branch weighting (see gdl_scorer.hpp): an SQ class
+//                 counts the supports of its anchor's child branches on its quartet's internal path; a branch
+//                 without support counts as 0
 
 #include <cctype>
 #include <cmath>
@@ -163,6 +166,7 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
                          "                 [--cons-alternatives N] [--cons-groupings K] [--cons-pool P]\n"
                          "       GDL mode (multi-copy gene-family trees; auto: if a species occurs twice in a tree):\n"
                          "                 [--write-rooted <file>] [--write-decomposed <file>] [-t threads] [--quiet]\n"
+                         "                 [--weight support] [--support-scale MIN MAX]\n"
                          "       wqfm-tree --quartets -i <weighted quartets or gene trees> -o <output> [-t threads]\n"
                          "                 [--write-quartets <file>] [--quartet-beta B] [--qfm-jdk N] [--resolve-polytomies] [--quiet]\n");
     std::exit(2);
@@ -172,7 +176,24 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
 // the speciation-driven quartet score (GdlScorer). Leaf labels are species names here.
 void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, const std::string& cons_path,
              const std::string& cons_out_path, const std::string& rooted_out, const std::string& decomp_out, SearchOptions opt,
-             const std::function<void(const std::string&)>& log, std::chrono::steady_clock::time_point t0) {
+             double support_max, const std::function<void(const std::string&)>& log, std::chrono::steady_clock::time_point t0) {
+    const bool weighted = opt.weighting & 1;
+    if (weighted) {                    // supports to [0, 1] before the trees are edited (edits combine supports)
+        double smax = 0;
+        long with = 0, internal = 0;
+        for (const auto& t : gene_trees)
+            for (size_t v = 0; v < t.parent.size(); ++v) {
+                if (t.parent[v] < 0 || t.children[v].empty()) continue;
+                ++internal;
+                if (!std::isnan(t.support[v])) { ++with; smax = std::max(smax, t.support[v]); }
+            }
+        if (support_max < 0) support_max = smax > 1 ? 100 : 1;
+        log(std::to_string(with) + " of " + std::to_string(internal) + " internal branches have supports (max " + std::to_string(smax) +
+            "); rescaling from [" + std::to_string(opt.support_min) + ", " + std::to_string(support_max) + "]; anchor-branch support weighting");
+        for (auto& t : gene_trees)
+            for (double& x : t.support)
+                if (!std::isnan(x)) x = std::min(1.0, std::max(0.0, (x - opt.support_min) / (support_max - opt.support_min)));
+    }
     std::vector<std::string> labels;
     for (const auto& t : gene_trees)
         for (size_t v = 0; v < t.label.size(); ++v)
@@ -200,7 +221,7 @@ void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, c
     std::vector<ParsedTree>().swap(gene_trees);
     if (!rooted_out.empty()) {
         std::ofstream o(rooted_out);
-        for (const auto& t : rooted) o << newick(t, species) << "\n";
+        for (const auto& t : rooted) o << newick(t, species, weighted) << "\n";
     }
     std::vector<FamilyTree> flat;
     for (auto& p : pieces) for (auto& t : p) flat.push_back(std::move(t));
@@ -209,10 +230,32 @@ void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, c
         std::ofstream o(decomp_out);
         for (const auto& t : flat) o << newick(t, species) << "\n";
     }
-    const GdlData data = build_gdl_data(rooted, tags, n);
+    if (weighted) {                    // the branches that weight classes: from speciation nodes to internal children
+        double sum = 0;
+        long cnt = 0, missing = 0;
+        for (int g = 0; g < k; ++g) {
+            const FamilyTree& t = rooted[g];
+            for (int v : t.postorder()) {
+                if (t.leaf(v) || !tags[g][v]) continue;
+                for (int c : t.children[v]) {
+                    if (t.leaf(c)) continue;
+                    const double x = v == t.root ? same_branch_support(t.support[t.children[v][0]], t.support[t.children[v][1]]) : t.support[c];
+                    ++cnt;
+                    if (std::isnan(x)) ++missing;
+                    else sum += x;
+                }
+            }
+        }
+        char buf[200];
+        std::snprintf(buf, sizeof buf, "%ld branches from speciation nodes to internal children: mean support %.4f (missing counted as 0: %ld)",
+                      cnt, cnt ? sum / cnt : 0.0, missing);
+        log(buf);
+    }
+    const GdlData data = build_gdl_data(rooted, tags, n, weighted);
     std::vector<FamilyTree>().swap(rooted);
     log(std::to_string(data.speciation_nodes) + " speciation and " + std::to_string(data.duplication_nodes) + " duplication nodes; " +
         std::to_string(data.anchors()) + " distinct speciation tripartitions over " + std::to_string(data.components()) + " species sets");
+    opt.weighting = 0;                 // the weights are in the data; the search itself is unweighted
 
     std::string cons_newick;
     if (!cons_path.empty()) {
@@ -418,14 +461,16 @@ int main(int argc, char** argv) {
             }
         }
         if (gdl) {
-            if (!trace_path.empty() || !replay_path.empty() || !order_path.empty() || !sublog_path.empty() || opt.weighting ||
+            if (!trace_path.empty() || !replay_path.empty() || !order_path.empty() || !sublog_path.empty() || (opt.weighting & 2) ||
+                length_scale != 1.0 || support_power != 1.0 ||
                 opt.tqmc || opt.weak_alpha || opt.fm_skip_weak || opt.kappa != 1 || opt.power != 0 || opt.dummy_gamma != 0 ||
                 opt.init_kappa >= 0 || resolve || opt.init_exact > 0 || opt.init_local > 0 || opt.init_starts > 0 || opt.exact_no_fm ||
                 opt.cons_fm > 0 || !exact_log_path.empty())
-                throw std::runtime_error("GDL mode: --trace, --replay, --taxa-order, --subproblem-log, --weight, --resolve-polytomies "
-                                         "and the experimental objectives and starts apply to wQFM-TREE only");
+                throw std::runtime_error("GDL mode: --trace, --replay, --taxa-order, --subproblem-log, --weight length|hybrid, "
+                                         "--length-scale, --support-power, --resolve-polytomies and the experimental objectives "
+                                         "and starts apply to wQFM-TREE only");
             log("GDL mode (wQFM-GDL-T)" + std::string(mode == "auto" ? ": a species occurs more than once in a gene tree" : ""));
-            run_gdl(gene_trees, out_path, cons_path, cons_out_path, rooted_out_path, decomp_out_path, opt, log, t0);
+            run_gdl(gene_trees, out_path, cons_path, cons_out_path, rooted_out_path, decomp_out_path, opt, support_max, log, t0);
             return 0;
         }
         if (!rooted_out_path.empty() || !decomp_out_path.empty())
