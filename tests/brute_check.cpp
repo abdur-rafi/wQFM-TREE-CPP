@@ -221,10 +221,12 @@ struct Brute {
 };
 
 // resolve_polytomies(F): every internal node has two children, each tree keeps its taxa, every quartet
-// is resolved, and quartets resolved in F keep their topology. Returns the number of failures.
+// is resolved, and quartets resolved in F keep their topology and their hybrid weight (with a missing
+// support counted as 0.3): the resolution keeps every branch's support and length, and its new branches
+// have support 0 and length 0. Returns the number of failures.
 long check_resolve(const Forest& F, const Brute& brute, long& quartets) {
     const Forest R = resolve_polytomies(F);
-    const Brute rb(R);
+    const Brute rb(R), fw(F, 3, 0.3), rw(R, 3, 0.3);
     long bad = 0;
     for (int g = 0; g < F.k; ++g) {
         for (int v = R.tree_off[g]; v < R.tree_off[g + 1]; ++v) {
@@ -245,6 +247,14 @@ long check_resolve(const Forest& F, const Brute& brute, long& quartets) {
                         if (after == 0 || (before != 0 && before != after)) {
                             std::printf("RESOLVE tree %d: quartet %d %d %d %d: %d -> %d\n", g, P[i], P[j], P[k], P[l], before, after);
                             ++bad;
+                        } else if (before != 0) {
+                            const int a = P[i], b = before == 1 ? P[j] : before == 2 ? P[k] : P[l];
+                            const int c = before == 1 ? P[k] : P[j], d = before == 3 ? P[k] : P[l];
+                            const double w0 = fw.quartet_weight(g, a, b, c, d), w1 = rw.quartet_weight(g, a, b, c, d);
+                            if (std::fabs(w0 - w1) > 1e-12) {
+                                std::printf("RESOLVE tree %d: quartet %d %d %d %d: weight %.10g -> %.10g\n", g, a, b, c, d, w0, w1);
+                                ++bad;
+                            }
                         }
                         ++quartets;
                     }

@@ -49,7 +49,8 @@ Forest make_forest(const std::vector<ParsedTree>& trees, const Taxa& taxa);
 // pipeline did (runResolvingPolytomy.sh: DendroPy's resolve_polytomies() without a random generator):
 // the first two children in Newick order are joined under a new node, which becomes the last child,
 // until two children remain. The result equals make_forest on the resolved Newick trees. New branches
-// get support 0 and length 0.
+// get support 0 (an arbitrary resolution) and length 0, except the root's last one: with its sibling's
+// branch it forms one branch of the unrooted tree, which keeps the sibling's support.
 Forest resolve_polytomies(const Forest& f);
 
 }  // namespace wqfm
