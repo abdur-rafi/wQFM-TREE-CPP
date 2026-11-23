@@ -102,7 +102,7 @@ How the anchor-branch weights compare, as better / tied / worse replicates (sign
 
 The anchor-branch weights help where there are duplications, and they are the best of these methods at dup1 and dup3 with losses.
 
-The dup0 rows of the GDL columns are not GDL mode: these runs used `--mode auto`, which falls back to TREE mode when no species occurs twice in a tree. They are wQFM-TREE-C on the resolved trees, and with weighting, TREE mode counts a branch without support as fully supported (DISCO + support counts it as 0). The dup0 values of the anchor-branch column (3.41, 6.67) are those of DISCO + support with missing supports counted as 1. The pooled comparisons above include these rows.
+The dup0 rows of the GDL columns are not GDL mode: these runs used `--mode auto`, which falls back to TREE mode when no species occurs twice in a tree. They are wQFM-TREE-C on the resolved trees, and with weighting, TREE mode then counted a branch without support as fully supported (DISCO + support counts it as 0; TREE mode now does too, see `--support-default` in the README). The dup0 values of the anchor-branch column (3.41, 6.67) are those of DISCO + support with missing supports counted as 1. The pooled comparisons above include these rows.
 
 ## Class-mean weighting (`--weight support|length|hybrid`)
 
@@ -112,7 +112,7 @@ In GDL mode, `--weight` weights every SQ class by the mean, over its member gene
 - length: exp(−total length of its four pendant paths);
 - hybrid: the product of the two.
 
-The class weight is this mean times the locus-aware weights, so a class still counts once, as in GDL-T. A branch without support counts as 0 and one without length as 0, and the root's two branches are one branch. With every support 1 and every length 0 the objective is the unweighted GDL objective, and on complete single-copy trees it is WScorer's. The scorer is `WGdlScorer` in `src/wgdl.{hpp,cpp}`.
+The class weight is this mean times the locus-aware weights, so a class still counts once, as in GDL-T. A branch without support counts as 0 (`--support-default D` changes this, as in TREE mode; branches added by polytomy resolution always count as 0) and one without length as 0, and the root's two branches are one branch. With every support 1 and every length 0 the objective is the unweighted GDL objective, and on complete single-copy trees it is WScorer's. The scorer is `WGdlScorer` in `src/wgdl.{hpp,cpp}`.
 
 How it is computed:
 

@@ -28,7 +28,7 @@ WGdlGeometry build_wgdl_geometry(const std::vector<FamilyTree>& trees, const std
     G.spec.assign(total, 0);
     G.e.assign(total, 1.0);
     G.d.assign(total, 0.0);
-    auto clamp01 = [](double s) { return std::isnan(s) ? 0.0 : std::min(1.0, std::max(0.0, s)); };
+    auto clamp01 = [&](double s) { return std::min(1.0, std::max(0.0, std::isnan(s) ? o.support_missing : s)); };
     auto dfac = [&](double s) { return o.support ? std::pow(1.0 - clamp01(s), o.support_power) : 0.0; };
     std::vector<int> map;
     for (int g = 0; g < K; ++g) {

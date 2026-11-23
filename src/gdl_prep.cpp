@@ -144,6 +144,9 @@ void resolve_polytomies_dendropy(FamilyTree& t) {
             t.children[nn] = {c1, c2};
             t.parent[c1] = t.parent[c2] = nn;
             t.parent[nn] = v;
+            // an arbitrary resolution has support 0 (as --resolve-polytomies in TREE mode), except the root's last
+            // join: with its sibling's branch it forms one branch of the unrooted tree, which keeps that support
+            if (!(v == t.root && t.children[v].size() == 1)) t.support[nn] = 0.0;
             t.children[v].push_back(nn);
         }
     }

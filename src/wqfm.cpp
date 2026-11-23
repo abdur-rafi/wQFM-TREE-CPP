@@ -101,7 +101,8 @@ Search::Search(const Forest& f, const ConsensusPartitioner& cons, Trace* trace, 
       fm_patience_(opt.fm_patience), fm_skip_flips_(opt.fm_skip_flips), progress_secs_(opt.progress_secs), t_start_(std::chrono::steady_clock::now()), sublog_(opt.subproblem_log),
       kappa_(opt.kappa), power_(opt.power), gamma_(opt.dummy_gamma), tqmc_(opt.tqmc), tqmc_search_(opt.tqmc && opt.tqmc_search),
       tqmc_dscale_(opt.tqmc_dscale), fm_alpha_(opt.tqmc ? opt.tqmc_alpha : std::nan("")),
-      fm_skip_weak_(opt.fm_skip_weak), weak_alpha_(opt.weak_alpha), weighting_(opt.weighting), smin_(opt.support_min), smax_(opt.support_max), gdl_(opt.gdl), wgdl_(opt.wgdl) {
+      fm_skip_weak_(opt.fm_skip_weak), weak_alpha_(opt.weak_alpha), weighting_(opt.weighting), smin_(opt.support_min), smax_(opt.support_max),
+      smissing_(opt.support_missing), gdl_(opt.gdl), wgdl_(opt.wgdl) {
     if ((tqmc_search_ || weak_alpha_) && (trace || replay)) throw std::runtime_error("the search over alpha cannot be traced or replayed");
     if (sublog_) std::fprintf(sublog_, "# reals\tdummies\tinitial_score\tfinal_score\tfm_passes\tchanged\tinitial_T\tfinal_T\n");
     init_exact_ = opt.init_exact;
@@ -177,6 +178,7 @@ std::unique_ptr<IScorer> Search::acquire() {
         o.length = weighting_ & 2;
         o.smin = smin_;
         o.smax = smax_;
+        o.smissing = smissing_;
         sc = std::make_unique<WScorer>(F_, compress_, o);
     } else {
         sc = std::make_unique<Scorer>(F_, compress_);

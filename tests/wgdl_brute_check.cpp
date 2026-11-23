@@ -170,7 +170,7 @@ SatVio brute(const std::vector<FamilyTree>& trees, const std::vector<std::vector
             present[v] = pr;
         }
         auto len = [&](int v) { const double l = t.length[v]; return std::isnan(l) ? 0.0 : l; };
-        auto dfac = [&](double s) { return std::pow(1.0 - (std::isnan(s) ? 0.0 : s), o.support_power); };
+        auto dfac = [&](double s) { return std::pow(1.0 - (std::isnan(s) ? o.support_missing : s), o.support_power); };
         auto up_len = [&](int lo, int hi) { double L = 0; for (int x = lo; x != hi; x = t.parent[x]) L += len(x); return L; };
         auto path_len = [&](int a, int b) { const int c = lca(a, b); return up_len(a, c) + up_len(b, c); };
         // support factor prod (1 - s)^P over the branches from lo up to its ancestor hi
@@ -285,6 +285,7 @@ int main(int argc, char** argv) {
         o.length = mode & 2;
         if (!single && uni(0, 2) == 0) o.length_scale = 0.7;
         if (!single && uni(0, 2) == 0) o.support_power = 2.0;
+        o.support_missing = trial % 4 == 1 ? 1.0 : trial % 4 == 3 ? 0.4 : 0.0;   // a branch without support
         std::vector<FamilyTree> trees;
         std::vector<std::vector<char>> spec;
         for (int g = 0; g < k; ++g) {
@@ -396,6 +397,7 @@ int main(int argc, char** argv) {
             WScorer::Options wo;
             wo.support = o.support;
             wo.length = o.length;
+            wo.smissing = o.support_missing;
             WScorer ws(f, true, wo);
             ws.setup(u.sp, pool);
             ws.set_partition(pr, pd);

@@ -7,7 +7,7 @@
 // branches between the member's two anchor nodes (support), exp(-total length of its four pendant paths) (length), or
 // both. A class anchored at a speciation node v with children x, y and parent side K(v) has its pair(s) in x or y and
 // its members are all choices of one copy per species inside the species' part. A branch without support counts as
-// 0, without length as 0; the root's two branches are one branch. With supports 1 and lengths 0 the objective is
+// WGdlOptions::support_missing (0 by default), without length as 0; the root's two branches are one branch. With supports 1 and lengths 0 the objective is
 // GdlScorer's, and on complete single-copy trees WScorer's.
 //
 // The mean over members is an ordinary leaf-weighted sum once each leaf of species a weighs omega_a(v) / n_a(part)
@@ -37,6 +37,7 @@ struct WGdlOptions {
     bool support = false, length = false;
     double length_scale = 1.0;      // a branch counts exp(-length_scale * length)
     double support_power = 1.0;     // ... and (1 - s)^support_power in the support discounts
+    double support_missing = 0.0;   // the support (in [0, 1]) of a branch without one
 };
 
 // The rooted, tagged gene-family trees as flat arrays, built once. Nodes are renumbered in postorder per tree, so the
@@ -46,7 +47,7 @@ struct WGdlGeometry {
     std::vector<int> tree_off{0};               // nodes of tree g: tree_off[g] .. tree_off[g+1]-1, the root last
     std::vector<int> c0, c1, parent, size, species, anchor, cluster;   // anchor, cluster: speciation nodes, else -1
     std::vector<char> spec;
-    std::vector<double> e, d;                   // the branch to the parent: exp(-C l) (1 without lengths), (1 - s)^P (0 without supports)
+    std::vector<double> e, d;                   // the branch to the parent: exp(-C l) (1 without lengths), (1 - s)^P (0 without support weighting)
     std::vector<double> d_root;                 // per tree: (1 - s)^P of the root's branch (its two branches as one)
     std::vector<int> cfirst{0};                 // clusters of tree g: cfirst[g] .. cfirst[g+1]-1
     std::vector<int> ctop;                      // per cluster: its top node

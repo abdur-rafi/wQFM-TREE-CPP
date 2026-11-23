@@ -32,8 +32,9 @@ usage: python3 -I tools/astral2/run_methods.py -i INPUT -o OUTPUT --method METHO
                         Range of the gene-tree branch supports, mapped to 0..1 (default: 0 1, the
                         SH-like supports of the ASTRAL-II gene trees). Same for every method.
   --support-missing S   Support of a branch that has none, on the same scale (default: MAX, i.e.
-                        fully supported, as in wQFM-TREE). In the ASTRAL-II gene trees these are the
-                        branches above cherries of identical sequences, about 0.4 per tree.
+                        fully supported, as in the recorded runs; the methods' own default is MIN). In
+                        the ASTRAL-II gene trees these are the branches above cherries of identical
+                        sequences, about 0.4 per tree.
   --timeout SECS        Stop a run after SECS seconds and count it as failed (default: no limit)
   --extra ARGS          Extra arguments for the method, as one string (recorded in settings.json)
   --heartbeat SECS      Echo the latest log line of each running run every SECS (default: 60; 0: none)
@@ -57,7 +58,8 @@ Commands (GENES: the gene trees; OUT: the output tree; support options only with
   astral     BINARY -t 1 -o OUT GENES
              (--mode 1 hybrid, 2 support, 3 length, 4 none; ASTER's default search, -r 4 -s 4)
   tree-qmc   BINARY -i GENES -o OUT -w h|s|l|n [-n MIN -x MAX -d MISSING]
-  wqfm-tree  BINARY -i GENES -o OUT -t 1 [--weight hybrid|support|length --support-scale MIN MAX]
+  wqfm-tree  BINARY -i GENES -o OUT -t 1 [--weight hybrid|support|length --support-scale MIN MAX
+             --support-default MISSING]
   wqfm       BINARY --quartets -i GENES -o OUT -t 1
   wqfm-java  BINARY GENES-DIR/gt-cleaned GENES-DIR/cons-greedy.tre OUT A
              (the published pipeline: topology-only gene trees, greedy consensus, non-quartet type A)
@@ -146,7 +148,7 @@ def command(method, weight, binary, genes, out, smin, smax, missing, extra, thre
     if weight != 'none':
         cmd += ['--weight', weight]
     if supp:
-        cmd += ['--support-scale', fmt(smin), fmt(smax)]
+        cmd += ['--support-scale', fmt(smin), fmt(smax), '--support-default', fmt(missing)]
     return cmd + extra
 
 
@@ -262,8 +264,6 @@ def main():
     missing = smax if a.support_missing is None else a.support_missing
     if not smin < smax or not smin <= missing <= smax:
         sys.exit('need MIN < MAX and MIN <= --support-missing <= MAX')
-    if a.method == 'wqfm-tree' and a.weight in ('hybrid', 'support') and missing != smax:
-        sys.exit('wqfm-tree counts a branch without support as fully supported; --support-missing must be MAX')
     if a.jobs < 1:
         sys.exit('--jobs must be at least 1')
     binary = os.path.abspath(a.binary)

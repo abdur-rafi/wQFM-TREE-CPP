@@ -62,7 +62,9 @@ Taxa java_species_order(std::vector<std::string> labels);
 FamilyTree family_tree(const ParsedTree& p, const SpeciesMap& map, const Taxa& species);
 
 // DendroPy's resolve_polytomies(rng=None) on a force-rooted tree: for every node with more than two children
-// (postorder), repeatedly join the first two children under a new node appended as the last child.
+// (postorder), repeatedly join the first two children under a new node appended as the last child. The new
+// branches get support 0 (an arbitrary resolution) and no length, except the root's last one: with its sibling's
+// branch it forms one branch of the unrooted tree, which keeps the sibling's support.
 void resolve_polytomies_dendropy(FamilyTree& t);
 
 // DISCO's get_min_root + reroot_on_edge + the unifurcation suppression of tag(): reroots t at the edge with the

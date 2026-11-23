@@ -3,7 +3,8 @@
 #  1. BruteCheck:    Java score and gains (real + dummy taxa, after swaps) vs explicit quartet enumeration
 #  2. CompressCheck: collapsing single-dummy subtrees preserves the score exactly; Phase0Stats counts are right
 #  3. compare.sh:    C++ prototype vs Java on random incomplete gene trees with polytomies (bit-identical)
-#  4. brute_check:   C++ scorer (score, real and dummy gains, swaps) vs explicit quartet enumeration
+#  4. brute_check:   C++ scorer (score, real and dummy gains, swaps) vs explicit quartet enumeration;
+#                    also the weighted scorer (support and hybrid weights, a missing support as 0, 1 or 0.3)
 #  5. validate.sh:   full search, C++ replay of a Java trace: same tree, every score and gain within 1e-9
 #  6. threads:       byte-identical output with 1 and 4 threads
 #  7. consensus:     built-in greedy consensus equals PAUP's on the repo's 11-taxon example
@@ -29,6 +30,9 @@ quiet() { grep -v -E '^(taxon count|Gene trees count|total internal nodes|unique
 echo "== C++ scorer vs brute force (incl. subproblems with no real taxa)"
 "$B/brute_check" 1 300
 "$B/brute_check" 2 300
+echo "== weighted C++ scorer vs brute force (support, hybrid)"
+"$B/brute_check" 3 300 1 0 1
+"$B/brute_check" 4 300 1 0 3 5
 echo "== BruteCheck (Java scorer)"
 java -cp "$B/java-ref/classes" BruteCheck 1 300 "$B/tmp" | quiet
 echo "== CompressCheck"

@@ -81,13 +81,15 @@ make check      # brute-force checks + exact Java/C++ agreement; fails on any mi
 build/wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [-t <threads>]
                 [--write-consensus <file>] [--relative-eps] [--fm-keep-flips] [--fm-patience K]
                 [--resolve-polytomies] [--taxa-order <file>] [--trace <file>] [--no-compress]
-                [--subproblem-log <file>] [--weight support|length|hybrid]
+                [--subproblem-log <file>] [--weight support|length|hybrid] [--support-scale MIN MAX]
+                [--support-default D] [--length-scale C] [--support-power P]
 
 # GDL mode: multi-copy gene-family trees (auto-detected; species = label, the text before C, or a gene->species map)
 build/wqfm-tree -i <gene-family trees> -o <output> [--mode gdl] [--species-delim C] [-a <gene species map>]
                 [-t <threads>] [-c <consensus tree>] [--write-consensus <file>]
                 [--write-rooted <file>] [--write-decomposed <file>]
                 [--weight support|length|hybrid] [--support-scale MIN MAX] [--length-scale C] [--support-power P]
+                [--support-default D]
                                        # class-mean weighting: each quartet class weighted by the mean
                                        # wASTRAL-style weight of its member gene quartets
 
@@ -140,6 +142,14 @@ tools/phase0/run_phase0.sh <gene trees> <out dir> [consensus tree]
   node, appended as the last child, until two children remain, so the resolved trees are exactly
   DendroPy's. As in that script, the built-in consensus is still built from the unresolved trees.
   Polytomies are scored exactly without this option, so it is not needed for speed.
+- **Branches without support (`--support-default D`).** With `--weight support` or `hybrid`, a branch
+  without a support value counts as support D, on the input's scale (as weighted ASTRAL's `-d`). The
+  default is MIN of `--support-scale`, i.e. 0 after rescaling, as in weighted ASTRAL: such a branch then
+  drops out of 1 − Π(1 − s), as if it were contracted. Earlier versions counted it as fully supported;
+  `--support-default` with MAX (1, or 100 for bootstrap-scale supports) restores that. In FastTree gene
+  trees these branches are mostly the ones above groups of identical sequences, often of length ~0.
+  Branches added by `--resolve-polytomies` always have support 0. If no branch has a support, support
+  and hybrid weighting stop with an error.
 
 - **Quartet mode (`--quartets`).** Runs wQFM itself (Mahbub et al. 2021, v1.4 of
   [wQFM-2020](https://github.com/Mahim1997/wQFM-2020)), the quartet-amalgamation algorithm wQFM-TREE derives

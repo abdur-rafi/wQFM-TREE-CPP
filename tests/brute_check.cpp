@@ -12,9 +12,10 @@
 //   then counts 2 - kappa if satisfied, 1 - kappa if unresolved and -kappa if violated
 //   weighting: 0 none, 1 support, 2 length, 3 both. The reference weights a resolved quartet as in
 //   weighted ASTRAL: 1 - prod(1 - s_e) over the branches e between its two anchor nodes (a branch
-//   without support counts as 1), times exp(-L), L the length of the four paths from the leaves to
-//   their anchors (a branch without length counts as 0). In these modes the weighted scorer (WScorer)
-//   is checked against the reference, and the reference against itself.
+//   without support counts as 0, 1 or 0.3 in turn, WScorer::Options::smissing), times exp(-L), L the
+//   length of the four paths from the leaves to their anchors (a branch without length counts as 0).
+//   In these modes the weighted scorer (WScorer) is checked against the reference, and the reference
+//   against itself.
 //   dummy_taxa: at most this many taxa per dummy (default 3); above 3 the subproblems also get more
 //   taxa and more dummies, so that pairs of dummies spread over several branches together (the
 //   dummy-pair terms of the scorers) occur often.
@@ -78,12 +79,13 @@ std::string random_tree(std::vector<std::string> parts, double poly, bool rooted
 struct Brute {
     const Forest& F;
     int mode;                             // weighting: 0 none, 1 support, 2 length, 3 both
+    double smissing;                      // the support of a branch without one
     std::vector<std::vector<int>> dist;   // per tree: leaf-to-leaf distances, indexed [taxon*n + taxon]
     struct Edge { double s, l; };
     std::vector<std::vector<Edge>> edges;      // per tree: the unrooted tree's edges (a degree-2 root removed)
     std::vector<std::vector<uint64_t>> pmask;  // per tree: edges on the path between two taxa, [taxon*n + taxon]
 
-    explicit Brute(const Forest& f, int weighting = 0) : F(f), mode(weighting) {
+    explicit Brute(const Forest& f, int weighting = 0, double missing = 0) : F(f), mode(weighting), smissing(missing) {
         for (int g = 0; g < F.k; ++g) {
             const int off = F.tree_off[g], m = F.tree_off[g + 1] - off;
             std::vector<std::vector<int>> adj(m);
@@ -165,7 +167,7 @@ struct Brute {
         if (mode & 1) {
             double prod = 1.0;
             for (size_t e = 0; e < edges[g].size(); ++e)
-                if (central >> e & 1) prod *= 1.0 - (std::isnan(edges[g][e].s) ? 1.0 : edges[g][e].s);
+                if (central >> e & 1) prod *= 1.0 - (std::isnan(edges[g][e].s) ? smissing : edges[g][e].s);
             w *= 1.0 - prod;
         }
         if (mode & 2) {
@@ -309,15 +311,17 @@ int main(int argc, char** argv) {
             trees.push_back(parse_newick(random_tree(present, poly, unif() < 0.3)));
         }
         const Forest F = make_forest(trees, taxa);
-        const Brute brute(F, g_weight);
+        const double smissing = trial % 3 == 0 ? 0.0 : trial % 3 == 1 ? 1.0 : 0.3;
+        const Brute brute(F, g_weight, smissing);
         resolve_bad += check_resolve(F, brute, resolve_quartets);
         if (g_weight) {
-            // the reference's weights reduce to 1 when every support and length is absent, and are
-            // consistent (quartet_weight throws on a broken path identity or a weight outside [0, 1])
+            // the reference's weights reduce to 1 when every support and length is absent and a missing
+            // support counts as 1, and are consistent (quartet_weight throws on a broken path identity or
+            // a weight outside [0, 1])
             Forest Fn = F;
             std::fill(Fn.supp.begin(), Fn.supp.end(), std::nan(""));
             std::fill(Fn.blen.begin(), Fn.blen.end(), std::nan(""));
-            const Brute neutral(Fn, g_weight), plain(F, 0);
+            const Brute neutral(Fn, g_weight, 1.0), plain(F, 0);
             std::vector<int> side(n);
             for (auto& x : side) x = rnd(2);
             const std::vector<double> ones(n, 1.0);
@@ -334,6 +338,7 @@ int main(int argc, char** argv) {
             WScorer::Options o;
             o.support = g_weight & 1;
             o.length = g_weight & 2;
+            o.smissing = smissing;
             return std::make_unique<WScorer>(f, compress, o);
         };
 
