@@ -44,6 +44,7 @@ int FamilyTree::add(int sp) {
     children.emplace_back();
     species.push_back(sp);
     support.push_back(std::nan(""));
+    length.push_back(std::nan(""));
     return static_cast<int>(parent.size()) - 1;
 }
 
@@ -97,16 +98,17 @@ Taxa java_species_order(std::vector<std::string> labels) {
 FamilyTree family_tree(const ParsedTree& p, const SpeciesMap& map, const Taxa& species) {
     FamilyTree t;
     // ParsedTree keeps children in reverse Newick order; popping them off a stack restores Newick order. `carry`:
-    // the support of the branches of suppressed single-child nodes between u and its parent in t
-    struct Item { int u, par; double carry; };
-    std::vector<Item> st{{p.root, -1, std::nan("")}};
+    // the support and length of the branches of suppressed single-child nodes between u and its parent in t
+    struct Item { int u, par; double carry, carry_len; };
+    std::vector<Item> st{{p.root, -1, std::nan(""), std::nan("")}};
     while (!st.empty()) {
-        const auto [u, par, carry] = st.back();
+        const auto [u, par, carry, carry_len] = st.back();
         st.pop_back();
         const auto& ch = p.children[u];
         const double own = u == p.root || ch.empty() ? std::nan("") : path_support(carry, p.support[u]);
+        const double own_len = u == p.root ? std::nan("") : combine_length(carry_len, p.length[u]);
         if (ch.size() == 1) {                    // suppress a single-child node
-            st.push_back({ch[0], par, own});
+            st.push_back({ch[0], par, own, own_len});
             continue;
         }
         int v;
@@ -119,12 +121,13 @@ FamilyTree family_tree(const ParsedTree& p, const SpeciesMap& map, const Taxa& s
             v = t.add();
             if (par >= 0) t.support[v] = own;
         }
+        if (par >= 0) t.length[v] = own_len;
         if (par < 0) t.root = v;
         else {
             t.parent[v] = par;
             t.children[par].push_back(v);
         }
-        for (int c : ch) st.push_back({c, v, std::nan("")});
+        for (int c : ch) st.push_back({c, v, std::nan(""), std::nan("")});
     }
     return t;
 }
@@ -172,14 +175,17 @@ void suppress_unifurcations(FamilyTree& t) {
             t.root = child;
             t.parent[child] = -1;
             t.support[child] = std::nan("");
+            t.length[child] = std::nan("");
         } else {
             const int p = t.parent[v];
             remove_child(t, p, v);
             t.children[p].push_back(child);
             t.parent[child] = p;
             if (!t.leaf(child)) t.support[child] = path_support(t.support[child], t.support[v]);
+            t.length[child] = combine_length(t.length[child], t.length[v]);
         }
         t.support[v] = std::nan("");
+        t.length[v] = std::nan("");
         t.parent[v] = -1;
         q.push_back(child);
     }
@@ -189,7 +195,8 @@ void suppress_unifurcations(FamilyTree& t) {
 // of its parent); then every ancestor edge is reversed, the old parent appended as the last child. Supports move
 // with their branches (treeswift's branch_support): both halves of node's edge keep its support, a reversed edge
 // takes the support of the edge it was, and the two branches left at the old root (if it had two children) are
-// one branch, whose support goes to the remaining child before the old root is suppressed.
+// one branch, whose support goes to the remaining child before the old root is suppressed (their lengths add up
+// there). node's edge is split into two halves of its length.
 void reroot_on_edge(FamilyTree& t, int node) {
     if (node == t.root) return;
     const int old_root = t.root;
@@ -201,6 +208,8 @@ void reroot_on_edge(FamilyTree& t, int node) {
     t.children[nn] = {node};
     t.parent[node] = nn;
     t.support[nn] = t.support[node];
+    t.length[nn] = t.length[node] / 2;         // NaN stays NaN
+    t.length[node] = t.length[nn];
     std::vector<int> anc;
     for (int a = nn; t.parent[a] != -1; a = t.parent[a]) anc.push_back(a);
     for (int i = static_cast<int>(anc.size()) - 1; i >= 0; --i) {
@@ -210,9 +219,11 @@ void reroot_on_edge(FamilyTree& t, int node) {
         t.parent[cp] = curr;
         t.parent[curr] = -1;
         t.support[cp] = t.support[curr];        // the edge curr -> cp is now cp -> curr
+        t.length[cp] = t.length[curr];
     }
     t.root = nn;
     t.support[nn] = std::nan("");
+    t.length[nn] = std::nan("");
     if (t.children[old_root].size() == 1) {
         const int c = t.children[old_root][0];
         if (!t.leaf(c)) t.support[c] = same_branch_support(t.support[c], t.support[old_root]);
@@ -279,6 +290,7 @@ FamilyTree extract(const FamilyTree& t, int v) {
         const int c = t.children[f.u][f.next++];
         const int cc = o.add(t.species[c]);
         o.support[cc] = t.support[c];
+        o.length[cc] = t.length[c];
         o.parent[cc] = f.copy;
         o.children[f.copy].push_back(cc);
         fs.push_back({c, cc, 0});           // invalidates f
@@ -480,7 +492,7 @@ std::string greedy_consensus_family(const std::vector<FamilyTree>& trees, int n,
     return greedy_consensus_from_clades(n, static_cast<int>(ranked.size()), next_clade, species);
 }
 
-std::string newick(const FamilyTree& t, const Taxa& species, bool supports) {
+std::string newick(const FamilyTree& t, const Taxa& species, bool supports, bool lengths) {
     std::string out;
     struct Frame { int v; size_t next; };
     std::vector<Frame> st{{t.root, 0}};
@@ -495,13 +507,24 @@ std::string newick(const FamilyTree& t, const Taxa& species, bool supports) {
                 std::snprintf(buf, sizeof buf, "%.6g", t.support[f.v]);
                 out += buf;
             }
+            if (lengths && f.v != t.root && !std::isnan(t.length[f.v])) {
+                char buf[32];
+                std::snprintf(buf, sizeof buf, ":%.6g", t.length[f.v]);
+                out += buf;
+            }
             st.pop_back();
             continue;
         }
         if (f.next > 0) out += ',';
         const int c = t.children[f.v][f.next++];
-        if (t.leaf(c)) out += species.label[t.species[c]];
-        else {
+        if (t.leaf(c)) {
+            out += species.label[t.species[c]];
+            if (lengths && !std::isnan(t.length[c])) {
+                char buf[32];
+                std::snprintf(buf, sizeof buf, ":%.6g", t.length[c]);
+                out += buf;
+            }
+        } else {
             out += '(';
             st.push_back({c, 0});           // invalidates f
         }

@@ -64,17 +64,17 @@ Optimizations so far:
 
 Merging tripartitions that the score cannot tell apart would gain little. In the first 60 SIM200 subproblems only 9% of them are mergeable, even after identifying components by their real units, because the locus-aware dummy weights differ.
 
-## Experimental: anchor-branch support weighting
+## Anchor-branch support weighting (removed)
 
-`--weight support` in GDL mode weights each SQ class by the supports of the branches from its anchor (a speciation node u) to the children on its quartet's internal path:
+Commit 8cfecc6 added an experimental weighting (GDL mode, support only; later `--gdl-anchor-weights`). It has been removed: the class-mean weighting of the next section ties it with support weighting and beats it with hybrid weighting. Its results are kept here for comparison. It weighted each SQ class by the supports of the branches from its anchor (a speciation node u) to the children on its quartet's internal path:
 
 - a class with its pair in one child part weighs s, the support of the branch to that child;
 - a class with a pair on both child sides weighs 1 − (1 − s0)(1 − s1); at the root the two branches are one branch, so it weighs s;
 - a branch without support counts as 0.
 
-Every member gene quartet of the class has these branches on its internal path, so the weight is a lower bound of the weighted-ASTRAL support weight 1 − Π(1 − s) over the whole path. The score stays linear in three weights per tripartition, so equal tripartitions still merge and the scorer keeps its speed.
+Every member gene quartet of the class has these branches on its internal path, so the weight is a lower bound of the weighted-ASTRAL support weight 1 − Π(1 − s) over the whole path. The score stayed linear in three weights per tripartition, so equal tripartitions still merged and the scorer kept its speed.
 
-Branch supports now survive preprocessing: parsing, polytomy resolution, DISCO rerooting (supports move with their branches) and unifurcation suppression. `tests/gdl_brute_check.cpp` checks this on random trees, and on SIM200 all 250,752 supported branches of 1,000 FastTree gene-family trees came through unchanged. The weighted scorer passes the same brute-force checks, with class weights taken from each enumerated quartet's own path, and it equals the unweighted scorer when every support is 1.
+Branch supports now survive preprocessing: parsing, polytomy resolution, DISCO rerooting (supports move with their branches) and unifurcation suppression. `tests/gdl_brute_check.cpp` checks this on random trees, and on SIM200 all 250,752 supported branches of 1,000 FastTree gene-family trees came through unchanged. The weighted scorer passed the same brute-force checks, with class weights taken from each enumerated quartet's own path, and it equalled the unweighted scorer when every support was 1.
 
 On the 199 SIM200 replicates of the weighting test (`experiments/gdl-weighted`, 1,000 FastTree gene-family trees each), mean RF to the true species tree:
 
@@ -100,4 +100,87 @@ How the anchor-branch weights compare, as better / tied / worse replicates (sign
 | DISCO + support | 80 / 57 / 62 | 0.15 |
 | DISCO + hybrid | 73 / 45 / 81 | 0.57 |
 
-The anchor-branch weights help where there are duplications, and they are the best method at dup1 and dup3 with losses. Without duplications they change nothing (3.41 against 3.43), while full-path weighting of the same trees reaches 2.85 with supports and 2.50 with the hybrid weights. So the deeper branches of each quartet's path matter. Full class-mean weighting is the next step: every member gene quartet weighted over its whole path, the class weighing the mean over its members.
+The anchor-branch weights help where there are duplications, and they are the best of these methods at dup1 and dup3 with losses.
+
+The dup0 rows of the GDL columns are not GDL mode: these runs used `--mode auto`, which falls back to TREE mode when no species occurs twice in a tree. They are wQFM-TREE-C on the resolved trees, and with weighting, TREE mode counts a branch without support as fully supported (DISCO + support counts it as 0). The dup0 values of the anchor-branch column (3.41, 6.67) are those of DISCO + support with missing supports counted as 1. The pooled comparisons above include these rows.
+
+## Class-mean weighting (`--weight support|length|hybrid`)
+
+In GDL mode, `--weight` weights every SQ class by the mean, over its member gene quartets, of each member's weighted-ASTRAL weight. A member picks one copy of each of the class's four species inside that species' part. Its weight is computed as wQFM-TREE-C's WScorer weights a quartet:
+
+- support: 1 − Π(1 − s) over the branches between the member's two anchor nodes;
+- length: exp(−total length of its four pendant paths);
+- hybrid: the product of the two.
+
+The class weight is this mean times the locus-aware weights, so a class still counts once, as in GDL-T. A branch without support counts as 0 and one without length as 0, and the root's two branches are one branch. With every support 1 and every length 0 the objective is the unweighted GDL objective, and on complete single-copy trees it is WScorer's. The scorer is `WGdlScorer` in `src/wgdl.{hpp,cpp}`.
+
+How it is computed:
+
+- **Leaf weights.** Each leaf weighs ω/n, where n is the number of copies of its species in its part. The mean over members then becomes an ordinary leaf-weighted sum.
+- **One pass per speciation cluster.** Within a cluster (speciation nodes joined by parent–child edges) n and ω are constant. So one bottom-up pass gives every part's singles and pair sums, the latter both plain and discounted by Π(1 − s). Each pass also keeps per-dummy sums for the exclusions within one unit. The parent side's singles come from a top-down recursion.
+- **Gains.** Real taxa's gains come from an adjoint pass: the score is multilinear in each real taxon's side, and the squares of copies of one species are written as exact polynomials. Dummy taxa's gains are exact per anchor: an anchor's value is a function of its part sums and of a few sums over its dummies and dummy pairs. One pass over the anchor's dummy pairs gives how each of these sums changes when any one dummy moves.
+- **Contraction per subproblem.** A subtree whose leaves all belong to one unit enters a pass as a single leaf: all its pairs are excluded anyway, as same-species or same-dummy pairs. An anchor whose two children are both such subtrees is skipped. Only the clusters of the remaining anchors get passes, since a cluster is active or inactive as a whole and an active cluster's ancestors are active. The parent-side recursion runs only along the paths from the root to those anchors.
+
+| check | result |
+|---|---|
+| `tests/wgdl_brute_check.cpp` vs explicit enumeration of every member gene quartet (random multi-copy trees with dummies, NaN supports and lengths, duplications at the root, ≥4 copies; every third trial with many trees and small dummies) | score at κ 1 and 0, every real and dummy gain by moving it and recomputing, swaps, batch scores, 1 vs 3 threads bitwise; 8 seeds × 300 trials, about 32,600 checks, no failures |
+| reductions | supports 1 and lengths 0 give the unweighted GDL scorer; complete single-copy trees give WScorer for support, length and hybrid |
+| planted mutations | all 34 caught except two that cannot change results (one only lowers contraction; one only affects clusters that never get passes) |
+| contracted vs uncontracted scorer, SIM200 | identical trees on 18 hybrid, 4 support and 2 length replicates |
+| threads | identical trees with 1 and 4 threads (SIM200; S25 in `tools/check.sh`) |
+
+On the 199 SIM200 replicates, class-mean hybrid weighting, mean RF % on the 159 replicates with duplications:
+
+| condition | GDL, class-mean hybrid | DISCO + hybrid | GDL, anchor-branch | GDL | ASTRAL-Pro3 (stored) | class-mean vs GDL | class-mean vs DISCO + hybrid |
+|---|---|---|---|---|---|---|---|
+| dup0.25_loss0.1 | **3.66** | 3.71 | 4.32 | 4.72 | 5.91 | 14/2/4 | 8/7/5 |
+| dup0.25_loss1 | **4.41** | 4.65 | 5.00 | 4.92 | 6.14 | 9/4/6 | 9/6/4 |
+| dup1_ILS25 | **2.05** | 2.25 | 2.37 | 2.55 | 3.18 | 14/3/3 | 9/7/4 |
+| dup1_loss0.1 | **3.38** | 3.89 | 3.76 | 4.09 | 5.05 | 13/3/4 | 13/2/5 |
+| dup1_loss1 | **4.90** | 5.30 | 5.10 | 5.53 | 6.92 | 10/4/6 | 8/9/3 |
+| dup3_ILS25 | **1.84** | 1.94 | 2.10 | 2.45 | 3.31 | 15/4/1 | 7/9/4 |
+| dup3_loss0.1 | **3.23** | 4.07 | 3.36 | 3.51 | 4.67 | 8/7/5 | 16/1/3 |
+| dup3_loss1 | 4.14 | 4.62 | **4.02** | 4.14 | 5.28 | 8/5/7 | 13/1/6 |
+| all 159 | **3.45** | 3.80 | 3.75 | 3.98 | 5.05 | 91/32/36, p = 1e-6 | 83/42/34, p = 7e-6 |
+
+The comparison columns count replicates where class-mean hybrid is better / tied / worse; p is the sign test. Against the anchor-branch weights it is 77/39/43 (p = 0.002). The dup0 conditions are left out because those runs fall back to TREE mode (see the previous section).
+
+Support and length weighting alone, same 159 replicates:
+
+| condition | GDL, class-mean support | GDL, anchor-branch support | DISCO + support | GDL, class-mean length | DISCO + length | GDL |
+|---|---|---|---|---|---|---|
+| dup0.25_loss0.1 | 4.39 | 4.32 | 4.24 | **4.22** | 4.39 | 4.72 |
+| dup0.25_loss1 | 4.86 | 5.00 | 4.86 | **4.68** | 5.05 | 4.92 |
+| dup1_ILS25 | **2.20** | 2.37 | 2.30 | 2.53 | 2.55 | 2.55 |
+| dup1_loss0.1 | **3.66** | 3.76 | 3.99 | 3.86 | 4.32 | 4.09 |
+| dup1_loss1 | 5.35 | **5.10** | 5.43 | 5.58 | 6.11 | 5.53 |
+| dup3_ILS25 | 2.12 | **2.10** | 2.32 | 2.25 | 2.35 | 2.45 |
+| dup3_loss0.1 | 3.43 | 3.36 | 4.07 | **3.33** | 4.27 | 3.51 |
+| dup3_loss1 | **3.81** | 4.02 | 4.37 | 4.12 | 4.87 | 4.14 |
+| all 159 | **3.72** | 3.75 | 3.94 | 3.81 | 4.23 | 3.98 |
+
+Paired over the 159 (better / tied / worse, sign test):
+
+| comparison | result |
+|---|---|
+| class-mean support vs GDL | 73/46/40, p = 0.003 |
+| class-mean support vs DISCO + support | 73/49/37, p = 0.0008 |
+| class-mean support vs anchor-branch support | 41/79/39, p = 0.91 |
+| class-mean length vs GDL | 63/57/39, p = 0.02 |
+| class-mean length vs DISCO + length | 83/44/32, p = 2e-6 |
+| class-mean hybrid vs class-mean support | 74/51/34, p = 0.0002 |
+| class-mean hybrid vs class-mean length | 76/45/38, p = 0.0005 |
+
+Each weighting beats unweighted GDL mode and the same weighting on the DISCO-decomposed trees. Support and length alone are about equal (64/40/55, p = 0.46), and together (hybrid) they are clearly better than either. Class-mean support and anchor-branch support are equal overall; the anchor-branch weights do best only at dup1_loss1 (9 vs 2 replicates, p = 0.07), where class-mean hybrid is better than both.
+
+Speed (MacBook M3 running other jobs, so the times are upper bounds):
+
+| data, 4 threads | GDL, unweighted | class-mean, first version | class-mean, contracted |
+|---|---|---|---|
+| SIM200 dup1_ILS25/01, 1,000 genes | 35.5 s | 174 s | 34 s |
+| 16 SIM200 replicates, 2 per condition with duplications | | 4,693 s in total | 966 s in total |
+| SIM500 dup3_loss0.1/01, 1,000 genes (the replicate in the performance section, here without swapping) | 221 s, 3.4 GB | | 374 s, 3.7 GB |
+
+On that SIM500 replicate, class-mean hybrid's tree has RF 5.02% against 9.64% for unweighted GDL mode (stored ASTRAL-Pro3: 11.24%); one replicate only.
+
+In the first version, every starting-bipartition candidate and every FM step swept every tree of every subproblem in full, and moving a dummy re-evaluated each anchor (O(D³) per anchor). Contraction makes the sweeps shrink with recursion depth, and the per-anchor dummy sums make dummy gains O(D + dummy pairs). On one thread, a SIM200 run now spends about 29% in starting-bipartition scores, 38% in FM steps and 34% in subproblem setup; a third of the setup is the activity filtering that the unweighted scorer also does.

@@ -15,6 +15,10 @@
 # 10. Java parity:     every subproblem's score and gains, and the final tree, equal the Java wQFM-GDL with the
 #                      tripartition key fixed (build/gdl-java-fixed) on S25
 # 11. GDL threads:     byte-identical output with 1 and 4 threads
+# 12. wgdl_brute_check: class-mean weighted GDL scorer (score, gains, swaps, batches, 1 vs 3 threads) vs explicit
+#                      enumeration of every member gene quartet; = GdlScorer with supports 1 and lengths 0; = WScorer on
+#                      complete single-copy trees
+# 13. weighted GDL threads: byte-identical output with 1 and 4 threads (S25, --weight hybrid)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -64,6 +68,9 @@ G="${WQFM_GDL_DIR:-$HERE/../../wQFM-GDL}"
 echo "== GDL scorer vs brute force (speciation-driven quartet classes, locus-aware weights)"
 "$B/gdl_brute_check" 1 400
 "$B/gdl_brute_check" 2 400
+echo "== weighted GDL scorer (class-mean) vs brute force"
+"$B/wgdl_brute_check" 1 300
+"$B/wgdl_brute_check" 2 300
 S25="$G/testData/S25_genetrees.newick"
 PY="${GDL_PYTHON:-python3}"
 if "$PY" -c 'import dendropy, treeswift' 2> /dev/null; then
@@ -91,4 +98,8 @@ python3 -I "$HERE/tools/compare/rf.py" "$B/tmp/s25.java.tre" "$B/tmp/s25.tre"
 echo "== GDL threads: identical tree with 1 and 4 threads (S25)"
 "$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25t4.tre" -t 4 --quiet 2> /dev/null
 cmp "$B/tmp/s25.tre" "$B/tmp/s25t4.tre" && echo "identical"
+echo "== weighted GDL threads: identical tree with 1 and 4 threads (S25, --weight hybrid)"
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25w1.tre" --weight hybrid -t 1 --quiet 2> /dev/null
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25w4.tre" --weight hybrid -t 4 --quiet 2> /dev/null
+cmp "$B/tmp/s25w1.tre" "$B/tmp/s25w4.tre" && echo "identical"
 echo "all checks passed"

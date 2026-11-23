@@ -9,10 +9,10 @@ else
 endif
 WQFM_TREE_DIR ?= ..
 
-LIB_SRC := src/newick.cpp src/forest.cpp src/scorer.cpp src/consensus.cpp src/trace.cpp src/wqfm.cpp src/thread_pool.cpp src/greedy.cpp src/qscore.cpp src/wscorer.cpp src/qfm.cpp src/exact.cpp src/gdl_prep.cpp src/gdl_scorer.cpp
+LIB_SRC := src/newick.cpp src/forest.cpp src/scorer.cpp src/consensus.cpp src/trace.cpp src/wqfm.cpp src/thread_pool.cpp src/greedy.cpp src/qscore.cpp src/wscorer.cpp src/qfm.cpp src/exact.cpp src/gdl_prep.cpp src/gdl_scorer.cpp src/wgdl.cpp
 HEADERS := $(wildcard src/*.hpp)
 
-all: build/wqfm-tree build/qscore build/brute_check build/bench_scorer build/gainsweep build/gdl_prep_check build/gdl_brute_check build/gdl_java_check
+all: build/wqfm-tree build/qscore build/brute_check build/bench_scorer build/gainsweep build/gdl_prep_check build/gdl_brute_check build/gdl_java_check build/wgdl_brute_check
 
 build/wqfm-tree: $(LIB_SRC) src/main.cpp $(HEADERS)
 	@mkdir -p build
@@ -37,6 +37,10 @@ build/gdl_prep_check: $(LIB_SRC) tests/gdl_prep_check.cpp $(HEADERS)
 build/gdl_brute_check: $(LIB_SRC) tests/gdl_brute_check.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(NATIVE) -Isrc -o $@ $(LIB_SRC) tests/gdl_brute_check.cpp
+
+build/wgdl_brute_check: $(LIB_SRC) tests/wgdl_brute_check.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $(NATIVE) -Isrc -o $@ $(LIB_SRC) tests/wgdl_brute_check.cpp
 
 build/gdl_java_check: $(LIB_SRC) tests/gdl_java_check.cpp $(HEADERS)
 	@mkdir -p build

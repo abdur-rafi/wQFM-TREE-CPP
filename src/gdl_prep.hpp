@@ -31,12 +31,14 @@ std::unordered_map<std::string, std::string> read_species_table(const std::strin
 // Branch supports follow their branches through every edit, so the unrooted tree keeps its supports: rerooting
 // moves them along the reversed path (treeswift's reroot with branch_support), the two branches at a two-child
 // root are one branch of the unrooted tree (same_branch_support), and suppressing a single-child node joins two
-// branches into one (path_support). A branch added by polytomy resolution has none.
+// branches into one (path_support). A branch added by polytomy resolution has none. Branch lengths likewise: the
+// two halves of a rerooted branch keep its length, and joined branches add up (combine_length).
 struct FamilyTree {
     std::vector<int> parent;                   // -1: the root, or a detached node
     std::vector<std::vector<int>> children;
     std::vector<int> species;                  // a leaf's species id, -1 for internal nodes
     std::vector<double> support;               // of the branch to the parent; NaN: none (always at leaves and the root)
+    std::vector<double> length;                // of the branch to the parent; NaN: none (always at the root)
     int root = -1;
 
     int add(int sp = -1);
@@ -55,7 +57,8 @@ double same_branch_support(double a, double b);
 Taxa java_species_order(std::vector<std::string> labels);
 
 // The tree with leaves mapped to species ids (labels must be in `species`), and the supports of internal branches
-// (combined by path_support where a single-child node is suppressed; the root's label is ignored).
+// (combined by path_support where a single-child node is suppressed; the root's label is ignored) and branch lengths
+// (added up there).
 FamilyTree family_tree(const ParsedTree& p, const SpeciesMap& map, const Taxa& species);
 
 // DendroPy's resolve_polytomies(rng=None) on a force-rooted tree: for every node with more than two children
@@ -82,8 +85,8 @@ std::vector<FamilyTree> disco_decompose(const FamilyTree& t, const std::vector<c
 // seen, in tree order and postorder) and added greedily (greedy_consensus_from_clades).
 std::string greedy_consensus_family(const std::vector<FamilyTree>& trees, int n, const Taxa& species);
 
-// supports: also write the supports of internal branches (as %.6g), where present.
-std::string newick(const FamilyTree& t, const Taxa& species, bool supports = false);
+// supports / lengths: also write the supports of internal branches and the branch lengths (as %.6g), where present.
+std::string newick(const FamilyTree& t, const Taxa& species, bool supports = false, bool lengths = false);
 
 // Canonical text of a rooted multi-copy tree (children sorted), for comparing topologies.
 std::string canonical(const FamilyTree& t, const Taxa& species);

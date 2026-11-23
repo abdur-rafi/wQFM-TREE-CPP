@@ -18,6 +18,7 @@
 namespace wqfm {
 
 struct GdlData;
+struct WGdlGeometry;
 
 // Unrooted species tree (or subtree with dummy-taxon leaves) as an adjacency list.
 struct SpeciesTree {
@@ -95,6 +96,7 @@ struct SearchOptions {
     // wQFM-GDL mode: score speciation-driven quartets of these gene-family trees (GdlScorer) instead of the forest's
     // quartets; the forest then only gives the numbers of species and trees
     const GdlData* gdl = nullptr;
+    const WGdlGeometry* wgdl = nullptr;   // with gdl: class-mean weighted GDL (WGdlScorer)
 };
 
 struct SearchStats {
@@ -162,6 +164,7 @@ private:
     int weighting_ = 0;
     double smin_ = 0, smax_ = 1;
     const GdlData* gdl_ = nullptr;
+    const WGdlGeometry* wgdl_ = nullptr;
     // alpha: tqmc_objective's (the search passes each one it tries; otherwise fm_alpha_), NaN: the default objective
     double objective_gains(IScorer& sc, std::vector<double>& gr, std::vector<double>& gd, double alpha);
     double objective_value(IScorer& sc, double alpha);

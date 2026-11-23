@@ -4,14 +4,6 @@
 // gene-family trees count, one per equivalence class (same four species, same anchor LCA), with locus-aware
 // normalization. Scores and gains equal the Java NumSatSQBin2 / BookKeepingPerLevelDC values (with the
 // tripartition key fixed, see GdlData) and a brute-force SQ enumeration (tests/gdl_brute_check.cpp).
-//
-// Anchor-branch support weighting (experimental, --weight support in GDL mode): an SQ class anchored at a
-// speciation node u is weighted by the supports of the branches from u to its children that lie on the internal
-// path of the class's quartet topology (between the two anchor nodes of the quartet) -- the branch to the child
-// holding the pair of a ((a,b),c),d class, both branches for an ((a,b),(c,d)) class: s, or 1 - (1 - s0)(1 - s1)
-// (at the root the two branches are one branch, weight s). Every member gene quartet of the class has these
-// branches on its internal path, so this is a lower bound of the weighted-ASTRAL support weight 1 - prod(1 - s)
-// over the whole path, the same for all members of the class. A branch without support counts as 0.
 
 #include <cstdint>
 #include <vector>
@@ -42,10 +34,6 @@ struct GdlData {
     std::vector<int> comp_size;        // species per component
     std::vector<int> a0, a1, ak;       // anchors: c0 <= c1, k (-1: empty)
     std::vector<double> mult;          // how many speciation nodes have this tripartition
-    // with anchor-branch support weighting: 3 per anchor, summed over its speciation nodes, the weights of its
-    // classes with a pair on both child sides, with the pair in c0 (and one species in c1, one in k), and with the
-    // pair in c1; empty: unweighted (every class weighs mult)
-    std::vector<double> wt;
     long speciation_nodes = 0, duplication_nodes = 0;
 
     int components() const { return static_cast<int>(comp_size.size()); }
@@ -54,10 +42,10 @@ struct GdlData {
     int nchildren(int c) const { return c < n ? 0 : comp_off[c - n + 1] - comp_off[c - n]; }
 };
 
-// trees: rooted binary family trees (disco_root), spec: their disco_tag flags; n species. support_weights: also fill
-// GdlData::wt from the trees' branch supports (in [0, 1]; NaN counts as 0).
+// trees: rooted binary family trees (disco_root), spec: their disco_tag flags; n species. node_anchor: if given, per
+// tree and node the anchor (index into a0/a1/ak) of a speciation node, else -1.
 GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n,
-                       bool support_weights = false);
+                       std::vector<std::vector<int>>* node_anchor = nullptr);
 
 class GdlScorer final : public IScorer {
 public:

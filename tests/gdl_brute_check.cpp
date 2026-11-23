@@ -12,12 +12,9 @@
 // gain (by moving the unit and recomputing), batch scores and swaps; and on complete single-copy trees that
 // GdlScorer equals Scorer (the wQFM-TREE objective).
 //
-// Every third trial uses anchor-branch support weighting (random supports, some missing): the reference weights
-// each class by the supports of the branches from its anchor to the children on its quartet's internal path (the
-// child towards the pair's LCA; for a balanced quartet both, or the one root branch), found from the enumerated
-// quartet itself. Weighted with every support 1 must equal unweighted. Finally, branch supports must survive
-// Newick output, parsing, polytomy resolution and DISCO rerooting: every branch of the unrooted tree keeps its
-// support. Exit status 0 iff all agree to 1e-9 (relative).
+// Finally, branch supports and lengths must survive Newick output, parsing, polytomy resolution and DISCO
+// rerooting: every branch of the unrooted tree keeps its support and length. Exit status 0 iff all agree to 1e-9
+// (relative).
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -124,8 +121,6 @@ void nested(const DummyPool& pool, int id, double mult, const std::vector<char>&
 
 struct SatVio { double sat = 0, vio = 0; };
 
-double sup01(double s) { return std::isnan(s) ? 0.0 : s; }
-
 // random supports on the internal non-root branches: some missing, some 0 or 1
 void random_supports(FamilyTree& t) {
     for (int v : t.postorder()) {
@@ -135,9 +130,18 @@ void random_supports(FamilyTree& t) {
     }
 }
 
-// the reference: weighted satisfied and violated SQ classes (weighted: times the anchor-branch support weight)
+// random lengths on the non-root branches: some missing, some 0
+void random_lengths(FamilyTree& t) {
+    for (int v : t.postorder()) {
+        if (v == t.root) continue;
+        const int r = uni(0, 9);
+        t.length[v] = r == 0 ? std::nan("") : r == 1 ? 0.0 : std::uniform_real_distribution<double>(0, 0.5)(rng);
+    }
+}
+
+// the reference: weighted satisfied and violated SQ classes
 SatVio brute(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n, const Units& u,
-             const DummyPool& pool, const std::vector<int>& side_of_unit, bool weighted = false) {
+             const DummyPool& pool, const std::vector<int>& side_of_unit) {
     SatVio out;
     const int R = static_cast<int>(u.sp.reals.size());
     for (size_t g = 0; g < trees.size(); ++g) {
@@ -205,23 +209,15 @@ SatVio brute(const std::vector<FamilyTree>& trees, const std::vector<std::vector
             const int x = lca(a, b), y = lca(c, d);
             int anchor;
             auto anc = [&](int hi, int lo) { while (depth[lo] > depth[hi]) lo = t.parent[lo]; return lo == hi; };
-            auto child_towards = [&](int top, int lo) { while (t.parent[lo] != top) lo = t.parent[lo]; return lo; };
-            double wclass = 1;                  // the support of the anchor's child branches on the internal path x..y
             if (anc(y, x)) {                    // ((a,b),c),d: the anchors are x and where the nearer of c, d joins
                 const int u1 = lca(x, c), u2 = lca(x, d);
                 anchor = depth[u1] > depth[u2] ? u1 : u2;
-                wclass = sup01(t.support[child_towards(anchor, x)]);
             } else if (anc(x, y)) {
                 const int u1 = lca(y, a), u2 = lca(y, b);
                 anchor = depth[u1] > depth[u2] ? u1 : u2;
-                wclass = sup01(t.support[child_towards(anchor, y)]);
             } else {
                 anchor = lca(x, y);
-                const double sx = t.support[child_towards(anchor, x)], sy = t.support[child_towards(anchor, y)];
-                if (anchor == t.root) wclass = sup01(std::isnan(sx) ? sy : std::isnan(sy) ? sx : std::max(sx, sy));
-                else wclass = 1 - (1 - sup01(sx)) * (1 - sup01(sy));
             }
-            if (!weighted) wclass = 1;
             std::vector<int> key{anchor, s[0], s[1], s[2], s[3]};
             std::sort(key.begin() + 1, key.end());
             if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
@@ -231,7 +227,7 @@ SatVio brute(const std::vector<FamilyTree>& trees, const std::vector<std::vector
             // locus-aware weight at the anchor
             std::vector<double> coeff(n, 0.0);
             for (size_t j2 = 0; j2 < u.sp.dummies.size(); ++j2) nested(pool, u.sp.dummies[j2], 1, present[anchor], coeff);
-            double w = wclass;
+            double w = 1;
             for (int leaf : {a, b, c, d}) {
                 const int sp = t.species[leaf];
                 if (u.unit_of[sp] >= R) w /= coeff[sp];
@@ -274,6 +270,33 @@ std::map<std::vector<int>, double> branch_supports(const FamilyTree& t, const st
     return out;
 }
 
+// the unrooted tree's branches (terminal ones too) -> length, keyed as in branch_supports; the two branches at a
+// two-child root are one (their lengths add)
+std::map<std::vector<int>, double> branch_lengths(const FamilyTree& t, const std::function<int(int)>& key) {
+    std::vector<std::vector<int>> below(t.parent.size());
+    std::vector<int> all;
+    for (int v : t.postorder()) {
+        if (t.leaf(v)) { below[v] = {key(v)}; all.push_back(key(v)); continue; }
+        for (int c : t.children[v]) below[v].insert(below[v].end(), below[c].begin(), below[c].end());
+    }
+    std::sort(all.begin(), all.end());
+    std::map<std::vector<int>, double> out;
+    for (int v : t.postorder()) {
+        if (v == t.root) continue;
+        std::vector<int> side = below[v];
+        std::sort(side.begin(), side.end());
+        if (std::binary_search(side.begin(), side.end(), all[0])) {
+            std::vector<int> comp;
+            std::set_difference(all.begin(), all.end(), side.begin(), side.end(), std::back_inserter(comp));
+            side.swap(comp);
+        }
+        auto it = out.find(side);
+        if (it == out.end()) out.emplace(side, t.length[v]);
+        else it->second = combine_length(it->second, t.length[v]);
+    }
+    return out;
+}
+
 bool same_supports(const std::map<std::vector<int>, double>& a, const std::map<std::vector<int>, double>& b, double tol = 1e-12) {
     if (a.size() != b.size()) return false;
     for (auto ia = a.begin(), ib = b.begin(); ia != a.end(); ++ia, ++ib) {
@@ -307,17 +330,15 @@ int main(int argc, char** argv) {
     int fails = 0, checks = 0;
     for (int trial = 0; trial < trials; ++trial) {
         const bool single = trial % 5 == 4;        // complete single-copy trees: also compare with Scorer
-        const bool weighted = trial % 3 == 1;      // anchor-branch support weighting
         const int n = uni(4, 9);
         const int k = uni(1, 4);
         std::vector<FamilyTree> trees;
         std::vector<std::vector<char>> spec;
         for (int g = 0; g < k; ++g) {
             trees.push_back(random_tree(single ? n : uni(4, 13), n, single));
-            if (weighted) random_supports(trees.back());
             spec.push_back(disco_tag(trees.back(), n));
         }
-        const GdlData data = build_gdl_data(trees, spec, n, weighted);
+        const GdlData data = build_gdl_data(trees, spec, n);
         DummyPool pool;
         const Units u = random_units(n, pool, trial % 7 == 0);
         debug = std::getenv("GDL_DEBUG") && std::stoi(std::getenv("GDL_DEBUG")) == trial;
@@ -350,7 +371,7 @@ int main(int argc, char** argv) {
         if (trial % 2) sc.set_pool(&tp);
         sc.setup(u.sp, pool);
         sc.set_partition(pr, pd);
-        const SatVio base = brute(trees, spec, n, u, pool, side, weighted);
+        const SatVio base = brute(trees, spec, n, u, pool, side);
         const double ref = base.sat - base.vio;
         std::vector<double> gr, gd;
         const double s1 = sc.gains(gr, gd);
@@ -367,7 +388,7 @@ int main(int argc, char** argv) {
         for (int x = 0; x < R + D; ++x) {
             std::vector<int> s2 = side;
             s2[x] ^= 1;
-            const SatVio m = brute(trees, spec, n, u, pool, s2, weighted);
+            const SatVio m = brute(trees, spec, n, u, pool, s2);
             const double want = (m.sat - m.vio) - ref, got = x < R ? gr[x] : gd[x - R];
             ++checks;
             if (!close(got, want, sc.scale())) fail(std::string(x < R ? "real" : "dummy") + " gain " + std::to_string(x < R ? x : x - R), got, want);
@@ -378,7 +399,7 @@ int main(int argc, char** argv) {
         std::vector<int> s3 = side;
         s3[x] ^= 1;
         {
-            const SatVio m = brute(trees, spec, n, u, pool, s3, weighted);
+            const SatVio m = brute(trees, spec, n, u, pool, s3);
             ++checks;
             if (!close(sc.score(), m.sat - m.vio, sc.scale())) fail("after swap", sc.score(), m.sat - m.vio);
         }
@@ -395,28 +416,11 @@ int main(int argc, char** argv) {
         std::vector<double> out;
         sc.scores(batch, out);
         for (int q = 0; q < 3; ++q) {
-            const SatVio m = brute(trees, spec, n, u, pool, parts[q], weighted);
+            const SatVio m = brute(trees, spec, n, u, pool, parts[q]);
             ++checks;
             if (!close(out[q], m.sat - m.vio, sc.scale())) fail("batch " + std::to_string(q), out[q], m.sat - m.vio);
         }
-        if (weighted) {
-            // every support 1: the weighted scorer must equal the unweighted one
-            std::vector<FamilyTree> ones = trees;
-            for (auto& t : ones) for (int v : t.postorder()) if (!t.leaf(v) && v != t.root) t.support[v] = 1.0;
-            const GdlData d1 = build_gdl_data(ones, spec, n, true), d0 = build_gdl_data(ones, spec, n, false);
-            GdlScorer s1w(d1), s0w(d0);
-            s1w.setup(u.sp, pool);
-            s0w.setup(u.sp, pool);
-            s1w.set_partition(pr, pd);
-            s0w.set_partition(pr, pd);
-            std::vector<double> g1r, g1d, g0r, g0d;
-            const double v1 = s1w.gains(g1r, g1d), v0 = s0w.gains(g0r, g0d);
-            ++checks;
-            if (!close(v1, v0, s0w.scale())) fail("supports 1 vs unweighted", v1, v0);
-            for (int y = 0; y < R; ++y) if (!close(g1r[y], g0r[y], s0w.scale())) fail("supports 1: real gain", g1r[y], g0r[y]);
-            for (int y = 0; y < D; ++y) if (!close(g1d[y], g0d[y], s0w.scale())) fail("supports 1: dummy gain", g1d[y], g0d[y]);
-        }
-        if (single && !weighted) {
+        if (single) {
             // the same trees as an unrooted single-copy forest: the wQFM-TREE objective must agree
             Taxa taxa;
             for (int s = 0; s < n; ++s) taxa.add(std::to_string(s));
@@ -441,12 +445,14 @@ int main(int argc, char** argv) {
         const int n = single ? uni(4, 14) : uni(3, 8);
         FamilyTree t = random_tree(single ? n : uni(4, 16), n, single);
         random_supports(t);
+        random_lengths(t);
         unroot_like_fasttree(t);
         Taxa taxa;
         for (int x = 0; x < n; ++x) taxa.add(std::to_string(x));
-        FamilyTree p = family_tree(parse_newick(newick(t, taxa, true)), SpeciesMap{}, taxa);
+        FamilyTree p = family_tree(parse_newick(newick(t, taxa, true, true)), SpeciesMap{}, taxa);
         resolve_polytomies_dendropy(p);
         const auto before = branch_supports(p, [&](int v) { return v; });
+        const auto before_len = branch_lengths(p, [&](int v) { return v; });
         auto root_side = [&]() {              // the leaves below the root's first child
             std::vector<int> side, st{p.children[p.root][0]};
             while (!st.empty()) {
@@ -470,15 +476,22 @@ int main(int argc, char** argv) {
         if (!same_supports(before, branch_supports(p, [&](int v) { return v; }))) {
             if (sup_fails++ < 5) std::printf("supports trial %d: changed by rerooting: %s\n", trial, newick(t, taxa, true).c_str());
         }
+        ++checks;
+        if (!same_supports(before_len, branch_lengths(p, [&](int v) { return v; }), 1e-12))
+            if (sup_fails++ < 5) std::printf("lengths trial %d: changed by rerooting: %s\n", trial, newick(t, taxa, true, true).c_str());
         if (single) {
             ++checks;
             auto by_species = [](const FamilyTree& f) { return branch_supports(f, [&](int v) { return f.species[v]; }); };
             if (!same_supports(by_species(t), by_species(p), 1e-6))     // Newick keeps 6 significant digits
                 if (sup_fails++ < 5) std::printf("supports trial %d: changed by parsing/resolution: %s\n", trial, newick(t, taxa, true).c_str());
+            auto len_by_species = [](const FamilyTree& f) { return branch_lengths(f, [&](int v) { return f.species[v]; }); };
+            ++checks;
+            if (!same_supports(len_by_species(t), len_by_species(p), 1e-5))
+                if (sup_fails++ < 5) std::printf("lengths trial %d: changed by parsing/resolution: %s\n", trial, newick(t, taxa, true, true).c_str());
         }
     }
     fails += sup_fails;
-    std::printf("support survival: %d trees, %d with the root moved to another branch\n", trials, rerooted);
+    std::printf("support and length survival: %d trees, %d with the root moved to another branch\n", trials, rerooted);
     std::printf("%d trials, %d checks, %d failures\n", trials, checks, fails);
     return fails ? 1 : 0;
 }
