@@ -91,12 +91,14 @@ Forest resolve_polytomies(const Forest& f) {
         kids.assign(m, {});
         for (int v = 0; v < m; ++v)          // forest children are in reverse Newick order
             for (int i = f.child_off[off + v + 1] - 1; i >= f.child_off[off + v]; --i) kids[v].push_back(f.children[i] - off);
+        int root_join = -1;                  // the root's last join: its branch and its sibling's are one branch
         for (int v = 0; v < m; ++v) {
             if (kids[v].size() <= 2) continue;
             q.assign(kids[v].begin(), kids[v].end());
             while (q.size() > 2) {
                 const int a = q.front(); q.pop_front();
                 const int b = q.front(); q.pop_front();
+                if (v == m - 1 && q.size() == 1) root_join = static_cast<int>(kids.size());
                 q.push_back(static_cast<int>(kids.size()));
                 kids.push_back({a, b});
             }
@@ -123,7 +125,7 @@ Forest resolve_polytomies(const Forest& f) {
             r.parent.push_back(-1);
             const int tax = v < m ? f.taxon[off + v] : -1;
             r.taxon.push_back(tax);
-            r.supp.push_back(v < m ? f.supp[off + v] : 0.0);
+            r.supp.push_back(v < m ? f.supp[off + v] : v == root_join ? std::nan("") : 0.0);
             r.blen.push_back(v < m ? f.blen[off + v] : 0.0);
             if (tax >= 0) r.leaf_of[static_cast<size_t>(g) * r.n + tax] = nv;
         }
