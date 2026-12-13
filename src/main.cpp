@@ -3,8 +3,15 @@
 // usage: wqfm-tree -i <gene trees> -o <output> [-c <consensus tree>] [-t threads] [--relative-eps]
 //                  [--resolve-polytomies] [--taxa-order <file>] [--trace <file>] [--replay <java trace>]
 //                  [--subproblem-log <file>]
+//        GDL mode (wQFM-GDL-T, multi-copy gene-family trees; see docs/gdl-usage.md):
+//        wqfm-tree -i <gene-family trees> -o <output> [--mode auto|gdl] [--species-delim C] [-a <gene-species map>]
+//                  [-c <consensus tree>] [--write-consensus <file>] [--write-rooted <file>] [--write-decomposed <file>]
+//                  [-t threads] [--weight support|length|hybrid] ...
 //
-//   -i            gene trees, one Newick tree per line (branch lengths and support values are ignored)
+//   -i            gene trees, one Newick tree per line (branch lengths and supports are used only with --weight)
+//   --mode        auto (default): GDL mode if a species occurs twice in a gene tree; tree: wQFM-TREE; gdl: GDL mode
+//   --species-delim C  the species of a leaf is the text before the first C; -a: a "gene species" map file (first)
+//   --write-rooted, --write-decomposed  GDL mode: the DISCO-rooted gene-family trees, the decomposed single-copy trees
 //   -c            greedy consensus of the gene trees (e.g. PAUP's, as in run.sh); default: built in
 //                 (complete gene trees only; PAUP may break frequency ties differently)
 //   --write-consensus  write the consensus tree used

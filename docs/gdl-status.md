@@ -1,6 +1,6 @@
 # GDL mode: wQFM-GDL-T in C++
 
-This document describes how the C++ program runs wQFM-GDL-T (Rafi, Rumi, Hakim, Bayzid, RECOMB-CG 2026) and how the port was checked.
+This document describes how the C++ program runs wQFM-GDL-T (Rafi, Rumi, Hakim, Bayzid, RECOMB-CG 2026) and how the port was checked. For how to run it, and the input and output formats, see [gdl-usage.md](gdl-usage.md).
 
 `build/wqfm-tree` runs it when a species occurs twice in a gene tree, or when given `--mode gdl`. The search is wQFM's: consensus-based starting bipartitions, FM passes, divide and conquer with dummy taxa. The objective counts only speciation-driven quartets (SQs), one per equivalence class, with locus-aware normalization.
 

@@ -20,7 +20,9 @@ on multi-copy gene-family trees (gene duplication and loss): `--mode gdl`, or au
 occurs twice in a gene tree. The whole Java pipeline is native here: DendroPy's polytomy resolution, DISCO's
 rooting, tagging and decomposition, PAUP's greedy consensus, and the speciation-driven-quartet search. Every
 subproblem's score and gains equal the Java version's, with one bug fixed (see
-[docs/gdl-status.md](docs/gdl-status.md)), and the output is byte-identical for any thread count.
+[docs/gdl-status.md](docs/gdl-status.md)), and the output is byte-identical for any thread count. GDL mode can
+also weight quartets by gene-tree branch support and length (`--weight`, class-mean weighting).
+**How to run it, and the input and output formats: [docs/gdl-usage.md](docs/gdl-usage.md).**
 
 The repository also contains:
 
@@ -37,8 +39,10 @@ for the Phase 0 measurements, [docs/phase1-status.md](docs/phase1-status.md) for
 [docs/phase2-status.md](docs/phase2-status.md) for the Phase 2 optimizations,
 [docs/phase3-status.md](docs/phase3-status.md) for multithreading and the built-in consensus, and
 [docs/astral2-results.md](docs/astral2-results.md) for validation, accuracy and speed on the paper's
-ASTRAL-II datasets (and the kernel work done there), and [docs/oracle-experiment.md](docs/oracle-experiment.md)
-for the oracle experiment (initial bipartitions from the true species tree).
+ASTRAL-II datasets (and the kernel work done there), [docs/oracle-experiment.md](docs/oracle-experiment.md)
+for the oracle experiment (initial bipartitions from the true species tree),
+[docs/gdl-usage.md](docs/gdl-usage.md) for running GDL mode, and [docs/gdl-status.md](docs/gdl-status.md) for
+the GDL port's validation, weighting and performance.
 
 ## Layout
 
@@ -46,8 +50,8 @@ for the oracle experiment (initial bipartitions from the true species tree).
 |---|---|
 | `src/` | the C++ implementation (`wqfm-tree`): parser, forest, scorer, consensus split, search, thread pool, greedy consensus, trace/replay; `qfm.cpp`: wQFM (2020) on explicit weighted quartets (`--quartets`); `qscore` (exact quartet score of a species tree) |
 | `tests/brute_check.cpp` | C++ scorer, polytomy resolution and quartet score vs explicit quartet enumeration |
-| `src/gdl_prep.*`, `src/gdl_scorer.*` | GDL mode: DendroPy/DISCO-equivalent preprocessing, the consensus of decomposed trees, species-set DAG and speciation tripartitions, the speciation-driven quartet scorer |
-| `tests/gdl_brute_check.cpp`, `tests/gdl_prep_check.cpp`, `tests/gdl_java_check.cpp` | GDL scorer vs explicit enumeration of speciation-driven quartet classes; preprocessing vs DendroPy/DISCO/PAUP output files; scores and gains vs Java wQFM-GDL dumps |
+| `src/gdl_prep.*`, `src/gdl_scorer.*`, `src/wgdl.*` | GDL mode: DendroPy/DISCO-equivalent preprocessing, the consensus of decomposed trees, species-set DAG and speciation tripartitions, the speciation-driven quartet scorer; `wgdl.*`: the class-mean weighted GDL scorer (`--weight` in GDL mode) |
+| `tests/gdl_brute_check.cpp`, `tests/gdl_prep_check.cpp`, `tests/gdl_java_check.cpp`, `tests/wgdl_brute_check.cpp` | GDL scorer vs explicit enumeration of speciation-driven quartet classes; preprocessing vs DendroPy/DISCO/PAUP output files; scores and gains vs Java wQFM-GDL dumps; weighted GDL scorer vs explicit enumeration of member gene quartets |
 | `tools/gdl/` | builds Java wQFM-GDL (as released, and with the tripartition key fixed) with dump and trace hooks |
 | `tests/bench_scorer.cpp` | kernel micro-benchmark (ns per node, checksum of all results) |
 | `tools/astral2/` | ASTRAL-II runs scored against true and published trees; Java/C++ validation batches; `run_methods.py`: weighted ASTRAL, TREE-QMC or wQFM-TREE sweeps (parallel single-thread jobs, resumable) |
@@ -112,6 +116,34 @@ tools/phase0/run_phase0.sh <gene trees> <out dir> [consensus tree]
 
 `--taxa-order` takes `id label` lines or a Java trace. Taxon ids decide ties, and Java numbers taxa in
 `HashSet` order, so pass Java's order to reproduce a Java run exactly (see the phase 1 notes on ties).
+
+## Input and output
+
+GDL mode (multi-copy gene-family trees) has its own guide: [docs/gdl-usage.md](docs/gdl-usage.md). This section
+covers single-copy gene trees (wQFM-TREE).
+
+**Gene trees (`-i`)**
+- One Newick tree per line; lines without `(` are skipped. Trees may be rooted or unrooted.
+- Leaf labels are the taxon names. Each taxon may appear at most once per tree: with the default `--mode auto`,
+  a repeated label switches to GDL mode; with `--mode tree` it is an error.
+- Quoted labels (`'...'`) and comments in square brackets are accepted.
+- Polytomies are allowed and scored exactly.
+- Trees may miss taxa. The built-in consensus then cannot be built (`the built-in consensus needs complete gene
+  trees`), so pass one with `-c`, e.g. PAUP's greedy consensus as the Java wQFM-TREE's `run.sh` does.
+- Branch lengths (`:0.12`) and supports (a number as an internal node's label, `(a,b)95:0.12`) are optional and
+  used only with `--weight` (support on a 0–1 or 0–100 scale, detected or set with `--support-scale`).
+
+**Consensus tree (`-c`, optional).** A Newick tree on the same taxon names (the first line with `(`). It
+provides the initial bipartitions. By default it is built in; `--write-consensus` saves it.
+
+**Output (`-o`).** One line of Newick: the species tree, unrooted (the outermost node has three children),
+topology only, with no branch lengths or supports. ASTER's `astral -C -c species.tre -u 2 -o annotated.tre
+genes.tre` adds them to this topology if needed.
+
+**Log and exit status**
+- Progress messages go to stderr (`--quiet` hides them). Two summary lines with counts and times are always
+  printed at the end.
+- The exit status is 0 on success, 1 on an error (`error: ...` on stderr) and 2 on a bad command line.
 
 ## Notes
 
