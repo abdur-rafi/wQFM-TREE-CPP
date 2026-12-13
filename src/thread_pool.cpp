@@ -40,8 +40,7 @@ void ThreadPool::worker(int slot) {
             continue;
         }
         if (!tasks_.empty()) {
-            std::shared_ptr<Task> task = std::move(tasks_.front());
-            tasks_.pop_front();
+            auto task = take_task();
             lk.unlock();
             run(task);
             lk.lock();
@@ -101,9 +100,17 @@ std::shared_ptr<ThreadPool::Task> ThreadPool::submit(std::function<void()> fn) {
     {
         std::lock_guard<std::mutex> lk(m_);
         tasks_.push_back(task);
+        tasks_pending_.store(true, std::memory_order_relaxed);
     }
     work_cv_.notify_one();
     done_cv_.notify_all();                // a waiter may pick it up
+    return task;
+}
+
+std::shared_ptr<ThreadPool::Task> ThreadPool::take_task() {
+    auto task = std::move(tasks_.front());
+    tasks_.pop_front();
+    tasks_pending_.store(!tasks_.empty(), std::memory_order_relaxed);
     return task;
 }
 
@@ -131,8 +138,7 @@ bool ThreadPool::help_once(bool tasks_too) {
         return true;
     }
     if (tasks_too && !tasks_.empty()) {
-        std::shared_ptr<Task> task = std::move(tasks_.front());
-        tasks_.pop_front();
+        auto task = take_task();
         lk.unlock();
         run(task);
         return true;

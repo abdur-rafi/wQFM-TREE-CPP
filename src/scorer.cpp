@@ -1,10 +1,14 @@
 #include "scorer.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
+#include <string>
 
 namespace wqfm {
 
@@ -431,6 +435,17 @@ void Scorer::begin_forest() {
 }
 
 namespace {
+int node_limit_from_env(const char* name) {
+    const char* value = std::getenv(name);
+    if (!value) return 0;
+    const char* end = value + std::strlen(value);
+    int nodes = 0;
+    const auto parsed = std::from_chars(value, end, nodes);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || nodes < 0)
+        throw std::invalid_argument(std::string(name) + " must be a nonnegative integer");
+    return nodes;
+}
+
 inline std::uint64_t mix64(std::uint64_t x) {       // splitmix64 finaliser
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -462,6 +477,17 @@ void Scorer::finish_setup() {
     tchunk.push_back(K);
     build_shared(tchunk);
     const int Dn = D_.nodes(), G = static_cast<int>(gtrees_.size());
+
+    static const int heavy_first_min_nodes = node_limit_from_env("WQFM_HEAVY_FIRST_MIN_NODES");
+    gain_chunk_order_.clear();
+    if (heavy_first_min_nodes > 0 && Dn >= heavy_first_min_nodes && chunk_.size() > 2) {
+        gain_chunk_order_.resize(chunk_.size() - 1);
+        std::iota(gain_chunk_order_.begin(), gain_chunk_order_.end(), 0);
+        auto nodes = [this](int c) { return group_off_[chunk_[c + 1]] - group_off_[chunk_[c]]; };
+        std::stable_sort(gain_chunk_order_.begin(), gain_chunk_order_.end(),
+                         [&](int a, int b) { return nodes(a) > nodes(b); });
+        if (std::is_sorted(gain_chunk_order_.begin(), gain_chunk_order_.end())) gain_chunk_order_.clear();
+    }
 
     // per node, the dummies with weight below it: a cluster leaf's own, or the union of its children's
     // (summed in child order)
@@ -928,9 +954,9 @@ void Scorer::ensure_scratch() {
     }
 }
 
-void Scorer::run_chunks(const std::function<void(int, int)>& fn) {
+void Scorer::run_chunks(const std::function<void(int, int)>& fn, bool inline_only) {
     const int C = static_cast<int>(chunk_.size()) - 1;
-    if (pool_ && C > 1) pool_->parallel_for(C, fn);
+    if (pool_ && C > 1 && !inline_only) pool_->parallel_for(C, fn);
     else for (int c = 0; c < C; ++c) fn(c, 0);
 }
 
@@ -976,9 +1002,22 @@ void Scorer::scores(const Batch& batch, std::vector<double>& out) {
     }
 }
 
+namespace {
+
+int inline_gain_node_limit() {
+    static const int limit = node_limit_from_env("WQFM_INLINE_GAINS_MAX_NODES");
+    return limit;
+}
+
+}  // namespace
+
 double Scorer::gains(std::vector<double>& real_gain, std::vector<double>& dummy_gain) {
     const int W = R_ + d_;
-    run_chunks([&](int c, int slot) {
+    const bool inline_only = pool_ && chunk_.size() > 2 && D_.nodes() <= inline_gain_node_limit()
+                             && pool_->has_pending_tasks();
+    const bool reorder = pool_ && !inline_only && !gain_chunk_order_.empty();
+    run_chunks([&](int work, int slot) {
+        const int c = reorder ? gain_chunk_order_[work] : work;
         apply_moves(c);
         double* rg = &chunk_gain_[static_cast<size_t>(c) * W];
         std::fill(rg, rg + W, 0.0);
@@ -986,7 +1025,7 @@ double Scorer::gains(std::vector<double>& real_gain, std::vector<double>& dummy_
         for (int g = chunk_[c]; g < chunk_[c + 1]; ++g)
             s += tree_pass(g, true, rg, rg + R_, scratch_[slot], part_r_.data(), part_d_.data());
         chunk_score_[c] = s;
-    });
+    }, inline_only);
     moves_.clear();
     real_gain.assign(R_, 0.0);
     dummy_gain.assign(d_, 0.0);

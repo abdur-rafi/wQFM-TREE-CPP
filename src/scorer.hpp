@@ -245,7 +245,7 @@ private:
                              const int8_t* pr, const int8_t* pd);
     double poly_node(int v, double w, const double* X, double sqXB, double at, double bt, int rat, int rbt,
                      bool want, double& G0, double& G1, double coef[3], Scratch& S, const int8_t* pd);
-    void run_chunks(const std::function<void(int, int)>& fn);
+    void run_chunks(const std::function<void(int, int)>& fn, bool inline_only = false);
     void ensure_scratch();
     void set_partition_chunk(int c, const int8_t* pr, const int8_t* pd);
     void apply_moves(int c);
@@ -293,6 +293,7 @@ private:
     std::vector<double> pushe_, P_;
     // chunks of groups (fixed by the forest) and their partial results
     std::vector<int> chunk_;
+    std::vector<int> gain_chunk_order_;        // work assignment order for pooled gains
     std::vector<double> chunk_score_, chunk_gain_, batch_score_;
     std::vector<Scratch> scratch_;
     // compression scratch

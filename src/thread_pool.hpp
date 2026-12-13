@@ -36,6 +36,7 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     int threads() const { return static_cast<int>(workers_.size()) + 1; }
+    bool has_pending_tasks() const { return tasks_pending_.load(std::memory_order_relaxed); }
 
     void parallel_for(int n, const std::function<void(int, int)>& fn);
     std::shared_ptr<Task> submit(std::function<void()> fn);
@@ -53,6 +54,7 @@ private:
     void worker(int slot);
     void help(Job& job);
     Job* claimable_job();                // under the lock
+    std::shared_ptr<Task> take_task();   // under the lock, with a nonempty queue
     void run(const std::shared_ptr<Task>& task);
     bool help_once(bool tasks_too);      // one loop item or one task, if any
 
@@ -62,6 +64,7 @@ private:
     std::condition_variable done_cv_;    // loop callers and task waiters
     std::vector<Job*> jobs_;
     std::deque<std::shared_ptr<Task>> tasks_;
+    std::atomic<bool> tasks_pending_{false};   // advisory snapshot for choosing how to run a loop
     bool stop_ = false;
 };
 
