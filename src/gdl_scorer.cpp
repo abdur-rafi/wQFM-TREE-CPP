@@ -1,6 +1,7 @@
 #include "gdl_scorer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -101,8 +102,12 @@ inline Pairs move_dummy(Pairs x, const Sums& s, const double* w, int p) {
 }  // namespace
 
 GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n,
-                       std::vector<std::vector<int>>* node_anchor) {
+                       std::vector<std::vector<int>>* node_anchor, bool with_nodes) {
     GdlData d;
+    GdlData::Nodes& T = d.nodes;
+    std::vector<int> pos;                 // a tree's node -> its global index (postorder position + the tree's offset)
+    std::vector<std::vector<int>> dup_pieces;
+    if (with_nodes) T.off.assign(1, 0);
     if (node_anchor) node_anchor->assign(trees.size(), {});
     d.n = n;
     d.k = static_cast<int>(trees.size());
@@ -139,6 +144,26 @@ GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<s
         kpart.assign(m, -1);
         order = t.postorder();
         if (node_anchor) (*node_anchor)[g].assign(m, -1);
+        const int base = with_nodes ? T.count() : 0;
+        if (with_nodes) {
+            // only the nodes reachable from the root (the decomposition can leave others behind)
+            const int mo = static_cast<int>(order.size());
+            pos.assign(m, -1);
+            for (int i = 0; i < mo; ++i) pos[order[i]] = base + i;
+            T.parent.resize(base + mo);
+            T.child.resize(static_cast<size_t>(base + mo) * 2);
+            T.anchor.resize(base + mo, -1);
+            T.swapped.resize(base + mo, 0);
+            T.species.resize(base + mo, -1);
+            dup_pieces.resize(base + mo);
+            for (int v : order) {
+                const int x = pos[v];
+                T.parent[x] = t.parent[v] < 0 ? -1 : pos[t.parent[v]];
+                T.child[2 * x] = t.leaf(v) ? -1 : pos[t.children[v][0]];
+                T.child[2 * x + 1] = t.leaf(v) ? -1 : pos[t.children[v][1]];
+                if (t.leaf(v)) T.species[x] = t.species[v];
+            }
+        }
         auto B = [&](int v) { return bits.data() + static_cast<size_t>(v) * W; };
         for (int v : order) {
             uint64_t* bv = B(v);
@@ -180,6 +205,8 @@ GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<s
                     for (auto c = t.children[w].rbegin(); c != t.children[w].rend(); ++c) stack.push_back(*c);
                 }
             }
+            if (with_nodes)
+                for (int w : pieces) dup_pieces[pos[v]].push_back(pos[w]);
             if (pieces.empty()) {
                 comp[v] = comp[a];
                 continue;
@@ -221,7 +248,35 @@ GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<s
             }
             d.mult[ai->second] += 1;
             if (node_anchor) (*node_anchor)[g][v] = ai->second;
+            if (with_nodes) {
+                T.anchor[pos[v]] = ai->second;
+                T.swapped[pos[v]] = comp[a] > comp[b];
+            }
         }
+        if (with_nodes) T.off.push_back(T.count());
+    }
+    if (with_nodes) {
+        const int NV = T.count();
+        T.piece_off.assign(1, 0);
+        for (int x = 0; x < NV; ++x) {
+            T.piece.insert(T.piece.end(), dup_pieces[x].begin(), dup_pieces[x].end());
+            T.piece_off.push_back(static_cast<int>(T.piece.size()));
+        }
+        std::vector<int> depth(NV, 0);
+        T.leaf_off.assign(n + 1, 0);
+        T.depth.assign(n, 0.0);
+        for (int x = NV - 1; x >= 0; --x) {          // parents after their children: top down from the end
+            if (T.parent[x] >= 0) depth[x] = depth[T.parent[x]] + 1;
+            if (T.species[x] >= 0) {
+                ++T.leaf_off[T.species[x] + 1];
+                T.depth[T.species[x]] += depth[x];
+            }
+        }
+        for (int s = 0; s < n; ++s) T.leaf_off[s + 1] += T.leaf_off[s];
+        T.leaf.resize(T.leaf_off[n]);
+        std::vector<int> fill(T.leaf_off.begin(), T.leaf_off.end() - 1);
+        for (int x = 0; x < NV; ++x)
+            if (T.species[x] >= 0) T.leaf[fill[T.species[x]]++] = x;
     }
     for (const auto& ch : kids) {
         d.comp_child.insert(d.comp_child.end(), ch.begin(), ch.end());
@@ -303,6 +358,7 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
     pool_ = &pool;
     const int n = d_.n, C = d_.components(), Dm = static_cast<int>(sp.dummies.size());
     reals_ = sp.reals;
+    dummy_ids_ = sp.dummies;
     std::vector<int> real_of(n, -1);
     for (size_t i = 0; i < reals_.size(); ++i) real_of[reals_[i]] = static_cast<int>(i);
     pr_.assign(reals_.size(), 0);
@@ -699,6 +755,261 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
     for (int c = 0; c < chunks; ++c)
         for (int j = 0; j < Dm; ++j) (*gd)[j] += c_dg[static_cast<size_t>(c) * Dm + j];
     return total;
+}
+
+// ---------------------------------------------------------------- incremental scores (score_moves)
+
+namespace {
+// compensated (Neumaier) summation: the sums see many removals and re-additions of the same terms
+inline void nadd(double& s, double& c, double x) {
+    const double t = s + x;
+    c += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+    s = t;
+}
+}  // namespace
+
+bool GdlScorer::move_costs(double& setup, std::vector<double>& per_unit) const {
+    const GdlData::Nodes& T = d_.nodes;
+    if (!T.built() || an_.empty()) return false;
+    // A batch bipartition costs one sweep (local components, active anchors, their dummy entries). Scoring moves
+    // first visits every tree node and active anchor, then per move the nodes above the moved species' leaves (a
+    // dummy: of all its species), recomputing their anchors, and a dummy also every anchor that lists it. A batch
+    // sweep runs over components shared by many trees and a move over tree nodes, hence the large kNode (fitted on
+    // 500 and 1,000 simulated species, 1KP and SIM500: one move costs about 8 batch nodes per node above it).
+    constexpr double kSetup = 1.0, kNode = 8.0, kEntry = 4.0;
+    const double pass = static_cast<double>(L_) + static_cast<double>(an_.size()) + static_cast<double>(wts_.size());
+    const int R = reals(), Dm = dummies();
+    setup = kSetup * (static_cast<double>(T.count()) + static_cast<double>(an_.size())) / pass;
+    per_unit.assign(static_cast<size_t>(R) + Dm, 0.0);
+    for (int i = 0; i < R; ++i) per_unit[i] = kNode * T.depth[reals_[i]] / pass;
+    for (const Weights& x : wts_) per_unit[R + x.j] += kEntry / pass;
+    for (int j = 0; j < Dm; ++j) {
+        double dep = 0;
+        for (int s : (*pool_)[dummy_ids_[j]].flat) dep += T.depth[s];
+        per_unit[R + j] += kNode * dep / pass;
+    }
+    return true;
+}
+
+// The score as  sum over active anchors of mult f0  +  sum over speciation nodes q of X(q),
+//   X(q) = sum over sides p of R_p(c0) H_p(c1) + R_p(c1) H_p(c0)   (c0, c1: q's children),
+// with f0, h_p an anchor's score without the real units of its parent-side part k and the coefficients of their
+// counts rk_p (the score is affine in them: k enters only through the pairs with one taxon there), R_p(v) the
+// real units (species) on side p in v's subtree and H_p(v) the sum of h_p over the speciation nodes with an active
+// anchor in it. Each anchor node's rk_p is the sum of R_p over the sibling subtrees at the speciation nodes above
+// it (their species sets are disjoint), so the X terms add up the anchors' h_p rk_p.
+void GdlScorer::score_moves(const MoveSeq& seq, std::vector<double>& out) {
+    const GdlData::Nodes& T = d_.nodes;
+    if (!T.built()) throw std::logic_error("GdlScorer::score_moves: GdlData built without nodes");
+    const int Q = seq.steps(), R = reals(), Dm = dummies(), A = static_cast<int>(an_.size()), NV = T.count(), n = d_.n;
+    out.assign(Q, 0.0);
+    std::vector<int8_t> pr(R, 0), pd(Dm, 0);
+    auto finish = [&] {
+        pr_.assign(R, 0);
+        pd_.assign(Dm, 0);
+        for (int u : seq.units) {
+            if (u < R) pr_[u] ^= 1;
+            else pd_[u - R] ^= 1;
+        }
+    };
+    if (Q == 0) { finish(); return; }
+    const double ks = 2 - kappa_, kv = kappa_;
+    if (aidx_.size() != static_cast<size_t>(d_.anchors())) aidx_.assign(d_.anchors(), -1);
+    for (int a = 0; a < A; ++a) aidx_[an_[a]] = a;
+
+    // the trees with an active anchor, a node of each active anchor (its children's R are the anchor's), the
+    // leaves of each species in those trees, each dummy's anchors
+    std::vector<char> live(d_.k, 0);
+    std::vector<int> rep(A, -1);
+    for (int g = 0; g < d_.k; ++g)
+        for (int x = T.off[g]; x < T.off[g + 1]; ++x) {
+            const int a = T.anchor[x] >= 0 ? aidx_[T.anchor[x]] : -1;
+            if (a < 0) continue;
+            live[g] = 1;
+            if (rep[a] < 0) rep[a] = x;
+        }
+    std::vector<int> real_of(n, -1);
+    for (int i = 0; i < R; ++i) real_of[reals_[i]] = i;
+    std::vector<int> loff(n + 1, 0), lv;
+    for (int s = 0; s < n; ++s) {
+        for (int e = T.leaf_off[s]; e < T.leaf_off[s + 1]; ++e) {
+            const int x = T.leaf[e];
+            const int g = static_cast<int>(std::upper_bound(T.off.begin(), T.off.end(), x) - T.off.begin()) - 1;
+            if (live[g]) lv.push_back(x);
+        }
+        loff[s + 1] = static_cast<int>(lv.size());
+    }
+    std::vector<int> doff(Dm + 1, 0), da(wts_.size());
+    for (const Weights& x : wts_) ++doff[x.j + 1];
+    for (int j = 0; j < Dm; ++j) doff[j + 1] += doff[j];
+    {
+        std::vector<int> fill(doff.begin(), doff.end() - 1);
+        for (int a = 0; a < A; ++a)
+            for (int e = woff_[a]; e < woff_[a + 1]; ++e) da[fill[wts_[e].j]++] = a;
+    }
+
+    mv_r_.resize(static_cast<size_t>(NV) * 2);
+    mv_h_.resize(static_cast<size_t>(NV) * 2);
+    mv_x_.resize(NV);
+    mv_mark_.assign(NV, 0);
+    std::vector<double> f0(A), ha(static_cast<size_t>(A) * 2);
+    int* RR = mv_r_.data();
+    double* HH = mv_h_.data();
+    double* XX = mv_x_.data();
+    auto set_r = [&](int x) {
+        int* r = RR + 2 * static_cast<size_t>(x);
+        if (T.species[x] >= 0) {
+            const int i = real_of[T.species[x]];
+            r[0] = i >= 0 && pr[i] == 0;
+            r[1] = i >= 0 && pr[i] == 1;
+            return;
+        }
+        const int* r0 = RR + 2 * static_cast<size_t>(T.child[2 * x]);
+        r[0] = r0[0];
+        r[1] = r0[1];
+        if (T.anchor[x] >= 0) {
+            const int* r1 = RR + 2 * static_cast<size_t>(T.child[2 * x + 1]);
+            r[0] += r1[0];
+            r[1] += r1[1];
+        } else {
+            for (int e = T.piece_off[x]; e < T.piece_off[x + 1]; ++e) {
+                const int* rp = RR + 2 * static_cast<size_t>(T.piece[e]);
+                r[0] += rp[0];
+                r[1] += rp[1];
+            }
+        }
+    };
+    auto set_anchor = [&](int a) {           // the parts in the anchor's order (a0, a1), as its dummy weights
+        const int x = rep[a], sw = T.swapped[x];
+        const int* r0 = RR + 2 * static_cast<size_t>(T.child[2 * x + sw]);
+        const int* r1 = RR + 2 * static_cast<size_t>(T.child[2 * x + 1 - sw]);
+        Sums s{};
+        for (int p = 0; p < 2; ++p) {
+            s.T[0][p] = s.R[0][p] = r0[p];
+            s.T[1][p] = s.R[1][p] = r1[p];
+        }
+        for (int e = woff_[a]; e < woff_[a + 1]; ++e) {
+            const Weights& w = wts_[e];
+            const int p = pd[w.j];
+            s.T[0][p] += w.w[0];
+            s.T[1][p] += w.w[1];
+            s.T[2][p] += w.w[2];
+            s.Q[0][p] += w.w[0] * w.w[0];
+            s.Q[1][p] += w.w[1] * w.w[1];
+            s.P0K[p] += w.w[0] * w.w[2];
+            s.P1K[p] += w.w[1] * w.w[2];
+            s.P01[p] += w.w[0] * w.w[1];
+        }
+        const Pairs y = pairs(s);
+        double sat, vio;
+        sat_vio(y, sat, vio);
+        f0[a] = ks * sat - kv * vio;
+        // d sat / d T2[p] and d vio / d T2[p] (W0[p] = T0p T2p - P0K[p], W1[p] likewise)
+        for (int p = 0; p < 2; ++p) {
+            const int o = 1 - p;
+            const double ds = y.F0[o] * s.T[1][p] + y.F1[o] * s.T[0][p];
+            const double dv = y.L[o] * (s.T[0][p] + s.T[1][p]);
+            ha[2 * static_cast<size_t>(a) + p] = ks * ds - kv * dv;
+        }
+    };
+    auto set_hx = [&](int x) {
+        double* h = HH + 2 * static_cast<size_t>(x);
+        if (T.species[x] >= 0) {
+            h[0] = h[1] = 0;
+            XX[x] = 0;
+            return;
+        }
+        const int c0 = T.child[2 * x], c1 = T.child[2 * x + 1];
+        const double* h0 = HH + 2 * static_cast<size_t>(c0);
+        const double* h1 = HH + 2 * static_cast<size_t>(c1);
+        h[0] = h0[0] + h1[0];
+        h[1] = h0[1] + h1[1];
+        if (T.anchor[x] < 0) {
+            XX[x] = 0;
+            return;
+        }
+        const int a = aidx_[T.anchor[x]];
+        if (a >= 0) {
+            h[0] += ha[2 * static_cast<size_t>(a)];
+            h[1] += ha[2 * static_cast<size_t>(a) + 1];
+        }
+        const int* r0 = RR + 2 * static_cast<size_t>(c0);
+        const int* r1 = RR + 2 * static_cast<size_t>(c1);
+        XX[x] = r0[0] * h1[0] + r1[0] * h0[0] + r0[1] * h1[1] + r1[1] * h0[1];
+    };
+
+    double fs = 0, fc = 0, xs = 0, xc = 0;
+    for (int g = 0; g < d_.k; ++g)
+        if (live[g])
+            for (int x = T.off[g]; x < T.off[g + 1]; ++x) set_r(x);
+    for (int a = 0; a < A; ++a) {
+        set_anchor(a);
+        nadd(fs, fc, d_.mult[an_[a]] * f0[a]);
+    }
+    for (int g = 0; g < d_.k; ++g)
+        if (live[g])
+            for (int x = T.off[g]; x < T.off[g + 1]; ++x) {
+                set_hx(x);
+                if (T.anchor[x] >= 0) nadd(xs, xc, XX[x]);
+            }
+
+    std::vector<int> U, dirty;
+    std::vector<unsigned> astamp(A, 0);
+    unsigned stamp = 0;
+    for (int q = 0; q < Q; ++q) {
+        ++stamp;
+        U.clear();
+        dirty.clear();
+        auto climb = [&](int s) {
+            for (int e = loff[s]; e < loff[s + 1]; ++e)
+                for (int x = lv[e]; x >= 0 && mv_mark_[x] != stamp; x = T.parent[x]) {
+                    mv_mark_[x] = stamp;
+                    U.push_back(x);
+                }
+        };
+        const int ub = seq.off[q], ue = seq.off[q + 1];
+        for (int e = ub; e < ue; ++e) {
+            const int u = seq.units[e];
+            if (u < R) {
+                climb(reals_[u]);
+                continue;
+            }
+            const int j = u - R;
+            for (int s : (*pool_)[dummy_ids_[j]].flat) climb(s);
+            for (int t = doff[j]; t < doff[j + 1]; ++t)
+                if (astamp[da[t]] != stamp) { astamp[da[t]] = stamp; dirty.push_back(da[t]); }
+        }
+        for (int x : U) {
+            const int a = T.anchor[x] >= 0 ? aidx_[T.anchor[x]] : -1;
+            if (a >= 0 && astamp[a] != stamp) { astamp[a] = stamp; dirty.push_back(a); }
+        }
+        std::sort(U.begin(), U.end());
+        for (int x : U)
+            if (T.anchor[x] >= 0) nadd(xs, xc, -XX[x]);
+        for (int a : dirty) nadd(fs, fc, -d_.mult[an_[a]] * f0[a]);
+        for (int e = ub; e < ue; ++e) {
+            const int u = seq.units[e];
+            if (u < R) pr[u] ^= 1;
+            else pd[u - R] ^= 1;
+        }
+        for (int x : U) set_r(x);
+        for (int a : dirty) {
+            set_anchor(a);
+            nadd(fs, fc, d_.mult[an_[a]] * f0[a]);
+        }
+        for (int x : U) {
+            set_hx(x);
+            if (T.anchor[x] >= 0) nadd(xs, xc, XX[x]);
+        }
+        out[q] = (fs + fc) + (xs + xc);
+    }
+    for (int a = 0; a < A; ++a) aidx_[an_[a]] = -1;
+    finish();
+    // the per-node arrays are as large as the trees and a scorer lives on through its children's subproblems
+    std::vector<int>().swap(mv_r_);
+    std::vector<double>().swap(mv_h_);
+    std::vector<double>().swap(mv_x_);
+    std::vector<unsigned>().swap(mv_mark_);
 }
 
 }  // namespace wqfm

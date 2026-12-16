@@ -157,6 +157,7 @@ astral-pro3 -C -c species_tree.tre -u 2 -o species_tree.annotated.tre gene_famil
 | `--length-scale C` | length weight exp(−C × length) (default 1) |
 | `--support-power P` | support weight 1 − Π(1 − s)^P (default 1) |
 | `--fm-patience K`, `--fm-keep-flips`, `--relative-eps` | search options, as in single-copy mode (see the README) |
+| `--init-moves auto\|on\|off` | how each subproblem scores its starting-bipartition candidates: as one sequence of taxon moves, as a batch, or (`auto`, the default) whichever a cost estimate finds cheaper. The tree is the same. `off` also skips building a per-node table of the gene trees. |
 | `--quiet`, `--progress S` | log control |
 
 GDL mode rejects options that only make sense for single-copy wQFM-TREE:

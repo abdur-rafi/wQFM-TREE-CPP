@@ -131,10 +131,18 @@ public:
 
     int active_anchors() const { return static_cast<int>(an_.size()); }
 
+    // Incremental scores (IScorer::score_moves): an anchor's value is linear in its parent side's real single sums,
+    // so the score splits into per-anchor terms and per-path-entry terms; a step recomputes the pass nodes above the
+    // moved units' leaves, the anchors that see them, and the path entries above those anchors (wgdl.cpp).
+    bool move_costs(double& setup, std::vector<double>& per_unit) const override;
+    void score_moves(const MoveSeq& seq, std::vector<double>& out) override;
+
 private:
     void setup_from(const Subproblem& sp, const DummyPool& pool, const std::vector<int>* candidates);
     double sweep(bool want_gains, std::vector<double>* gr, std::vector<double>* gd);
     double tree_pass(int t, bool want_gains, double* dz, double* gd, Scratch& S) const;
+    void anchor_state(int e, const double* vx, const double* vy, const int* xr, const int* yr, const double* tkp,
+                      const int8_t* pd, double ks, double kv, Scratch& S) const;
     void dummy_constants(int t, Scratch& S, std::vector<std::pair<int, double>>& kap, std::vector<NPair>& nx,
                          std::vector<NPair>& ny, std::vector<int>& ko, std::vector<int>& xo, std::vector<int>& yo) const;
     struct TreePlan;

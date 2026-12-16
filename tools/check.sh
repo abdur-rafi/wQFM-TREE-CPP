@@ -8,7 +8,8 @@
 #                    also the weighted scorer (support and hybrid weights, a missing support as 0, 1 or 0.3)
 #  5. validate.sh:   full search, C++ replay of a Java trace: same tree, every score and gain within 1e-9
 #  6. threads:       byte-identical output with 1 and 4 threads, and with the initial-bipartition candidates scored
-#                    through moves or as a batch (--init-moves on / off)
+#                    through moves or as a batch (--init-moves on / off), unweighted and with hybrid weights (the
+#                    search trees with random supports and lengths)
 #  7. consensus:     built-in greedy consensus equals PAUP's on the repo's 11-taxon example
 # GDL mode (wQFM-GDL-T; needs the wQFM-GDL repository, WQFM_GDL_DIR, default ../../wQFM-GDL):
 #  8. gdl_brute_check: GDL scorer (score, gains, swaps, batches; = Scorer on complete single-copy trees) vs explicit
@@ -17,11 +18,11 @@
 #                      (skipped unless $GDL_PYTHON, default python3, can import dendropy and treeswift)
 # 10. Java parity:     every subproblem's score and gains, and the final tree, equal the Java wQFM-GDL with the
 #                      tripartition key fixed (build/gdl-java-fixed) on S25
-# 11. GDL threads:     byte-identical output with 1 and 4 threads
-# 12. wgdl_brute_check: class-mean weighted GDL scorer (score, gains, swaps, batches, 1 vs 3 threads) vs explicit
+# 11. GDL threads:     byte-identical output with 1 and 4 threads, and with --init-moves on / off
+# 12. wgdl_brute_check: class-mean weighted GDL scorer (score, gains, swaps, batches, move sequences, 1 vs 3 threads) vs explicit
 #                      enumeration of every member gene quartet; = GdlScorer with supports 1 and lengths 0; = WScorer on
 #                      complete single-copy trees
-# 13. weighted GDL threads: byte-identical output with 1 and 4 threads (S25, --weight hybrid)
+# 13. weighted GDL threads: byte-identical output with 1 and 4 threads, and with --init-moves on / off (S25, --weight hybrid)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -71,6 +72,23 @@ echo "== initial bipartitions: identical tree with the candidates scored through
 "$B/wqfm-tree" -i "$B/tmp/search.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/m_on.tre" --init-moves on 2> /dev/null
 "$B/wqfm-tree" -i "$B/tmp/search.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/m_off.tre" --init-moves off 2> /dev/null
 cmp "$B/tmp/m_on.tre" "$B/tmp/m_off.tre" && echo "identical"
+echo "== the same with hybrid weights (random supports and lengths)"
+python3 -I - "$B/tmp/search.tre" "$B/tmp/search.w.tre" <<'EOF'
+import random, re, sys
+random.seed(7)
+out = []
+for line in open(sys.argv[1]):
+    body = line.strip().rstrip(";")
+    if not body:
+        continue
+    body = re.sub(r"([A-Za-z0-9_]+)(?=[,)])", lambda m: f"{m.group(1)}:{random.uniform(0.01, 0.5):.4f}", body)
+    body = re.sub(r"\)(?=[,)])", lambda m: f"){random.uniform(0, 1):.3f}:{random.uniform(0.01, 0.5):.4f}", body)
+    out.append(body + ";")
+open(sys.argv[2], "w").write("\n".join(out) + "\n")
+EOF
+"$B/wqfm-tree" -i "$B/tmp/search.w.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/mw_on.tre" --weight hybrid --init-moves on 2> /dev/null
+"$B/wqfm-tree" -i "$B/tmp/search.w.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/mw_off.tre" --weight hybrid --init-moves off 2> /dev/null
+cmp "$B/tmp/mw_on.tre" "$B/tmp/mw_off.tre" && echo "identical"
 echo "== built-in greedy consensus vs PAUP (11-taxon example in ../input)"
 "$B/wqfm-tree" -i "$HERE/../input/gtree_11tax_est_5genes_R1.tre-cleaned" -o "$B/tmp/c11.tre" --write-consensus "$B/tmp/c11.cons" 2> /dev/null
 python3 -I "$HERE/tools/compare/rf.py" "$HERE/../input/gtree_11tax_est_5genes_R1.tre-cleaned-cons.greedy.tree" "$B/tmp/c11.cons"
@@ -108,8 +126,16 @@ python3 -I "$HERE/tools/compare/rf.py" "$B/tmp/s25.java.tre" "$B/tmp/s25.tre"
 echo "== GDL threads: identical tree with 1 and 4 threads (S25)"
 "$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25t4.tre" -t 4 --quiet 2> /dev/null
 cmp "$B/tmp/s25.tre" "$B/tmp/s25t4.tre" && echo "identical"
+echo "== GDL: identical tree with the initial bipartitions scored through moves and as a batch (S25)"
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25m_on.tre" --init-moves on --quiet 2> /dev/null
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25m_off.tre" --init-moves off --quiet 2> /dev/null
+cmp "$B/tmp/s25m_on.tre" "$B/tmp/s25m_off.tre" && echo "identical"
 echo "== weighted GDL threads: identical tree with 1 and 4 threads (S25, --weight hybrid)"
 "$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25w1.tre" --weight hybrid -t 1 --quiet 2> /dev/null
 "$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25w4.tre" --weight hybrid -t 4 --quiet 2> /dev/null
 cmp "$B/tmp/s25w1.tre" "$B/tmp/s25w4.tre" && echo "identical"
+echo "== weighted GDL: identical tree with the initial bipartitions scored through moves and as a batch (S25, --weight hybrid)"
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25wm_on.tre" --weight hybrid --init-moves on --quiet 2> /dev/null
+"$B/wqfm-tree" -i "$S25" -o "$B/tmp/s25wm_off.tre" --weight hybrid --init-moves off --quiet 2> /dev/null
+cmp "$B/tmp/s25wm_on.tre" "$B/tmp/s25wm_off.tre" && echo "identical"
 echo "all checks passed"

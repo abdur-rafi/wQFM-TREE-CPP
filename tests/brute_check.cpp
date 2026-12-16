@@ -491,7 +491,9 @@ int main(int argc, char** argv) {
             }
             // incremental scores along a random sequence of real and dummy moves (Scorer::score_moves), from
             // all units on side 0: against brute force; afterwards the scorer holds the last bipartition
-            if (sc.move_cost() >= 0) {
+            double ms_setup;
+            std::vector<double> ms_cost;
+            if (sc.move_costs(ms_setup, ms_cost)) {
                 const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size());
                 MoveSeq ms;
                 std::vector<int8_t> mr(R, 0), md(D, 0);

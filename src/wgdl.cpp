@@ -394,6 +394,68 @@ struct FAcc { double c1[2], cq1[2], nn[2], nnq[2], aXx[2], aKx[2], gx[2], aXy[2]
 
 constexpr int kV = 10;   // per pass node: S0 S1 R0 R1 P0 P1 P2 Q0 Q1 Q2 (P/Q: pairs on side 0, side 1, across)
 
+// score_moves: pass node i of a tree (P, and V, doff: the tree's) from its children, as step 1 of tree_pass computes
+// it, with its dummy entries de[doff[i] .. doff[i + 1]) already laid out (j, sa, sb) and overwritten in place
+void pass_node(const WGdlScorer::PNode* P, int i, double* V, const int* doff, DEnt* de,
+               const std::pair<int, double>* ssr, const int8_t* pr, const int8_t* pd) {
+    const WGdlScorer::PNode& nd = P[i];
+    double* x = &V[static_cast<size_t>(kV) * i];
+    if (nd.a < 0) {
+        std::fill_n(x, kV, 0.0);
+        if (nd.kind == 1) {
+            const double z = pr[nd.unit] == 0 ? 1.0 : 0.0;
+            x[0] = x[2] = nd.w * z;
+            x[1] = x[3] = nd.w * (1 - z);
+        } else if (nd.kind == 2) {
+            x[pd[nd.unit]] = nd.w;
+            DEnt& en = de[doff[i]];
+            en.X = nd.w;
+            en.M[0] = en.M[1] = en.MQ[0] = en.MQ[1] = 0;
+        }
+        return;
+    }
+    const int ia = nd.a, ib = nd.b;
+    const double ea = P[ia].e, eb = P[ib].e, da = P[ia].d, db = P[ib].d;
+    const double* xa = &V[static_cast<size_t>(kV) * ia];
+    const double* xb = &V[static_cast<size_t>(kV) * ib];
+    const double Aa[2] = {ea * xa[0], ea * xa[1]}, Ab[2] = {eb * xb[0], eb * xb[1]};
+    double o[3] = {Aa[0] * Ab[0], Aa[1] * Ab[1], Aa[0] * Ab[1] + Aa[1] * Ab[0]};
+    for (int e = doff[i]; e < doff[i + 1]; ++e) {
+        DEnt& en = de[e];
+        const int sa = en.sa, sb = en.sb;
+        const double Xa = sa >= 0 ? ea * de[sa].X : 0.0, Xb = sb >= 0 ? eb * de[sb].X : 0.0;
+        const int sd = pd[en.j];
+        if (sa >= 0 && sb >= 0) o[sd] -= Xa * Xb;
+        en.X = Xa + Xb;
+        for (int q = 0; q < 2; ++q) {
+            const double own = Xa * (Ab[q] - (sd == q ? Xb : 0.0)) + Xb * (Aa[q] - (sd == q ? Xa : 0.0));
+            en.M[q] = (sa >= 0 ? de[sa].M[q] : 0.0) + (sb >= 0 ? de[sb].M[q] : 0.0) + own;
+            en.MQ[q] = (sa >= 0 ? da * de[sa].MQ[q] : 0.0) + (sb >= 0 ? db * de[sb].MQ[q] : 0.0) + own;
+        }
+    }
+    for (int k = nd.ss0; k < nd.ss1; ++k) {
+        const double c = ssr[k].second, z = pr[ssr[k].first] == 0 ? 1.0 : 0.0;
+        o[0] -= c * z * z;
+        o[1] -= c * (1 - z) * (1 - z);
+        o[2] -= 2 * c * z * (1 - z);
+    }
+    x[0] = Aa[0] + Ab[0];
+    x[1] = Aa[1] + Ab[1];
+    x[2] = ea * xa[2] + eb * xb[2];
+    x[3] = ea * xa[3] + eb * xb[3];
+    for (int k = 0; k < 3; ++k) {
+        x[4 + k] = xa[4 + k] + xb[4 + k] + o[k];
+        x[7 + k] = da * xa[7 + k] + db * xb[7 + k] + o[k];
+    }
+}
+
+// compensated (Neumaier) summation: the sums see many removals and re-additions of the same terms
+inline void nadd(double& s, double& c, double x) {
+    const double t = s + x;
+    c += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+    s = t;
+}
+
 }  // namespace
 
 struct WGdlScorer::Scratch {
@@ -408,6 +470,9 @@ struct WGdlScorer::Scratch {
     std::vector<PLoc> plx, ply;
     std::vector<FAcc> fa;
     std::vector<int> loc;                      // top-level dummy -> local index at the current anchor (-1)
+    const DEnt* deb = nullptr;                 // anchor_state: the entries' base, and its results
+    AggState st;
+    AggConst c;
     // setup: per pass node, the nesting nodes' plain single sums (Y), the dummies' weighted single sums (X) and the
     // pair sums of two dummies (N); per tree node, the nesting nodes' parent-side single sums (Q, a range in qe)
     std::vector<int> yoff, xoff, noff, qse;
@@ -846,6 +911,97 @@ void WGdlScorer::plan_tree(int t, Scratch& S, TreePlan& out) const {
     }
 }
 
+// An anchor's state (S.st, S.c, the dummies present S.dl and their pairs S.plx, S.ply) from its children's pass values
+// vx, vy and dummy entries S.deb[xr[0] .. xr[1]) and S.deb[yr[0] .. yr[1]), with parent-side real singles tkp and the
+// dummies' sides pd. S.loc must hold -1 for every dummy (and does again on return).
+void WGdlScorer::anchor_state(int e, const double* vx, const double* vy, const int* xr, const int* yr, const double* tkp,
+                              const int8_t* pd, double ks, double kv, Scratch& S) const {
+    const AEnt& an = ae_[e];
+    const int ai = an.ai;
+    const int big = std::numeric_limits<int>::max();
+    const DEnt* de = S.deb;
+    S.c = AggConst{an.ex, an.ey, an.dx, an.dy, an.Delta, ks, kv};
+    const AggConst& c = S.c;
+    AggState& st = S.st;
+    for (int k = 0; k < 3; ++k) { st.Px[k] = vx[4 + k]; st.Qx[k] = vx[7 + k]; st.Py[k] = vy[4 + k]; st.Qy[k] = vy[7 + k]; }
+    for (int p = 0; p < 2; ++p) {
+        st.Sx[p] = vx[p]; st.Sy[p] = vy[p]; st.SK[p] = tkp[p];
+        st.Wx[p] = st.Ux[p] = st.Vx[p] = st.Wy[p] = st.Uy[p] = st.Vy[p] = 0;
+    }
+    st.C1 = st.CQ1 = st.C2 = st.CQ2 = st.Gx = st.Gy = 0;
+    // the dummies present: in x's list, y's list, or on the parent side
+    std::vector<DLoc>& dl = S.dl;
+    dl.clear();
+    {
+        int p = xr[0], q = yr[0], r = koff_[ai];
+        const int pe = xr[1], qe = yr[1], re = koff_[ai + 1];
+        while (p < pe || q < qe || r < re) {
+            const int j = std::min({p < pe ? de[p].j : big, q < qe ? de[q].j : big, r < re ? kap_[r].first : big});
+            DLoc d{j, -1, -1, pd[j], 0, 0, 0, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
+            if (p < pe && de[p].j == j) {
+                const DEnt& en = de[p];
+                d.exi = p;
+                d.Xx = en.X;
+                for (int s2 = 0; s2 < 2; ++s2) { d.Mx[s2] = en.M[s2]; d.MQx[s2] = en.MQ[s2]; }
+                ++p;
+            }
+            if (q < qe && de[q].j == j) {
+                const DEnt& en = de[q];
+                d.eyi = q;
+                d.Xy = en.X;
+                for (int s2 = 0; s2 < 2; ++s2) { d.My[s2] = en.M[s2]; d.MQy[s2] = en.MQ[s2]; }
+                ++q;
+            }
+            if (r < re && kap_[r].first == j) { d.kap = kap_[r].second; ++r; }
+            S.loc[j] = static_cast<int>(dl.size());
+            dl.push_back(d);
+        }
+    }
+    S.plx.clear();
+    S.ply.clear();
+    for (int e2 = nxoff_[ai]; e2 < nxoff_[ai + 1]; ++e2) {
+        const NPair& np2 = npx_[e2];
+        const int k = S.loc[np2.j], l = S.loc[np2.k];
+        if (k >= 0 && l >= 0) S.plx.push_back({k, l, np2.N, np2.NQ});
+    }
+    for (int e2 = nyoff_[ai]; e2 < nyoff_[ai + 1]; ++e2) {
+        const NPair& np2 = npy_[e2];
+        const int k = S.loc[np2.j], l = S.loc[np2.k];
+        if (k >= 0 && l >= 0) S.ply.push_back({k, l, np2.N, np2.NQ});
+    }
+    for (const DLoc& d : dl) S.loc[d.j] = -1;
+    // the sums over the dummies
+    for (const DLoc& d : dl) {
+        const int s = d.s, o = 1 - s;
+        st.SK[s] += d.kap;
+        st.C1 += d.Mx[o] * d.My[o];
+        st.CQ1 += d.MQx[o] * d.MQy[o];
+        st.Wx[s] += d.Xy * d.kap;
+        st.Wy[s] += d.Xx * d.kap;
+        const double mwx = d.Mx[o] - c.dx * d.MQx[o], mwy = d.My[o] - c.dy * d.MQy[o];
+        st.Ux[s] += mwx * d.Xy; st.Vx[s] += mwx * d.kap;
+        st.Uy[s] += mwy * d.Xx; st.Vy[s] += mwy * d.kap;
+    }
+    for (const PLoc& pp : S.plx) {
+        const DLoc &a = dl[pp.k], &b = dl[pp.l];
+        if (a.s != b.s) st.Gx += (pp.N - c.dx * pp.NQ) * (a.Xy * b.kap + b.Xy * a.kap);
+    }
+    for (const PLoc& pp : S.ply) {
+        const DLoc &a = dl[pp.k], &b = dl[pp.l];
+        if (a.s != b.s) st.Gy += (pp.N - c.dy * pp.NQ) * (a.Xx * b.kap + b.Xx * a.kap);
+    }
+    {
+        size_t u = 0, w = 0;
+        while (u < S.plx.size() && w < S.ply.size()) {
+            const PLoc &px = S.plx[u], &py = S.ply[w];
+            if (px.k != py.k ? px.k < py.k : px.l < py.l) { ++u; continue; }
+            if (px.k != py.k ? py.k < px.k : py.l < px.l) { ++w; continue; }
+            if (dl[px.k].s != dl[px.l].s) { st.C2 += px.N * py.N; st.CQ2 += px.NQ * py.NQ; }
+            ++u; ++w;
+        }
+    }
+}
+
 // One tree's contribution to the score; with want_gains also the derivatives of the score by each real taxon's side
 // indicator (dz, z = 1 on side 0) and the dummies' gains (gd).
 double WGdlScorer::tree_pass(int t, bool want, double* dz, double* gd, Scratch& S) const {
@@ -943,92 +1099,18 @@ double WGdlScorer::tree_pass(int t, bool want, double* dz, double* gd, Scratch& 
         S.atk.assign(2 * static_cast<size_t>(nk), 0.0);
     }
     double score = 0;
-    const int big = std::numeric_limits<int>::max();
+    S.deb = S.de.data();
     for (int e = ae_off_[t]; e < ae_off_[t + 1]; ++e) {
         const AEnt& an = ae_[e];
-        const int ix = an.ix, iy = an.iy, ai = an.ai;
+        const int ix = an.ix, iy = an.iy;
         const double* vx = &S.V[static_cast<size_t>(kV) * ix];
         const double* vy = &S.V[static_cast<size_t>(kV) * iy];
-        const AggConst c{an.ex, an.ey, an.dx, an.dy, an.Delta, ks, kv};
-        AggState st;
-        for (int k = 0; k < 3; ++k) { st.Px[k] = vx[4 + k]; st.Qx[k] = vx[7 + k]; st.Py[k] = vy[4 + k]; st.Qy[k] = vy[7 + k]; }
-        for (int p = 0; p < 2; ++p) {
-            st.Sx[p] = vx[p]; st.Sy[p] = vy[p]; st.SK[p] = S.tk[2 * static_cast<size_t>(an.k) + p];
-            st.Wx[p] = st.Ux[p] = st.Vx[p] = st.Wy[p] = st.Uy[p] = st.Vy[p] = 0;
-        }
-        st.C1 = st.CQ1 = st.C2 = st.CQ2 = st.Gx = st.Gy = 0;
-        // the dummies present: in x's list, y's list, or on the parent side
+        const int xr[2] = {S.doff[ix], S.doff[ix + 1]}, yr[2] = {S.doff[iy], S.doff[iy + 1]};
+        anchor_state(e, vx, vy, xr, yr, &S.tk[2 * static_cast<size_t>(an.k)], pd_.data(), ks, kv, S);
+        const AggConst& c = S.c;
+        const AggState& st = S.st;
         std::vector<DLoc>& dl = S.dl;
-        dl.clear();
-        {
-            int p = S.doff[ix], q = S.doff[iy], r = koff_[ai];
-            const int pe = S.doff[ix + 1], qe = S.doff[iy + 1], re = koff_[ai + 1];
-            while (p < pe || q < qe || r < re) {
-                const int j = std::min({p < pe ? S.de[p].j : big, q < qe ? S.de[q].j : big, r < re ? kap_[r].first : big});
-                DLoc d{j, -1, -1, pd_[j], 0, 0, 0, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
-                if (p < pe && S.de[p].j == j) {
-                    const DEnt& en = S.de[p];
-                    d.exi = p;
-                    d.Xx = en.X;
-                    for (int s2 = 0; s2 < 2; ++s2) { d.Mx[s2] = en.M[s2]; d.MQx[s2] = en.MQ[s2]; }
-                    ++p;
-                }
-                if (q < qe && S.de[q].j == j) {
-                    const DEnt& en = S.de[q];
-                    d.eyi = q;
-                    d.Xy = en.X;
-                    for (int s2 = 0; s2 < 2; ++s2) { d.My[s2] = en.M[s2]; d.MQy[s2] = en.MQ[s2]; }
-                    ++q;
-                }
-                if (r < re && kap_[r].first == j) { d.kap = kap_[r].second; ++r; }
-                S.loc[j] = static_cast<int>(dl.size());
-                dl.push_back(d);
-            }
-        }
         const int nd = static_cast<int>(dl.size());
-        S.plx.clear();
-        S.ply.clear();
-        for (int e2 = nxoff_[ai]; e2 < nxoff_[ai + 1]; ++e2) {
-            const NPair& np2 = npx_[e2];
-            const int k = S.loc[np2.j], l = S.loc[np2.k];
-            if (k >= 0 && l >= 0) S.plx.push_back({k, l, np2.N, np2.NQ});
-        }
-        for (int e2 = nyoff_[ai]; e2 < nyoff_[ai + 1]; ++e2) {
-            const NPair& np2 = npy_[e2];
-            const int k = S.loc[np2.j], l = S.loc[np2.k];
-            if (k >= 0 && l >= 0) S.ply.push_back({k, l, np2.N, np2.NQ});
-        }
-        for (const DLoc& d : dl) S.loc[d.j] = -1;
-        // the sums over the dummies
-        for (const DLoc& d : dl) {
-            const int s = d.s, o = 1 - s;
-            st.SK[s] += d.kap;
-            st.C1 += d.Mx[o] * d.My[o];
-            st.CQ1 += d.MQx[o] * d.MQy[o];
-            st.Wx[s] += d.Xy * d.kap;
-            st.Wy[s] += d.Xx * d.kap;
-            const double mwx = d.Mx[o] - c.dx * d.MQx[o], mwy = d.My[o] - c.dy * d.MQy[o];
-            st.Ux[s] += mwx * d.Xy; st.Vx[s] += mwx * d.kap;
-            st.Uy[s] += mwy * d.Xx; st.Vy[s] += mwy * d.kap;
-        }
-        for (const PLoc& pp : S.plx) {
-            const DLoc &a = dl[pp.k], &b = dl[pp.l];
-            if (a.s != b.s) st.Gx += (pp.N - c.dx * pp.NQ) * (a.Xy * b.kap + b.Xy * a.kap);
-        }
-        for (const PLoc& pp : S.ply) {
-            const DLoc &a = dl[pp.k], &b = dl[pp.l];
-            if (a.s != b.s) st.Gy += (pp.N - c.dy * pp.NQ) * (a.Xx * b.kap + b.Xx * a.kap);
-        }
-        {
-            size_t u = 0, w = 0;
-            while (u < S.plx.size() && w < S.ply.size()) {
-                const PLoc &px = S.plx[u], &py = S.ply[w];
-                if (px.k != py.k ? px.k < py.k : px.l < py.l) { ++u; continue; }
-                if (px.k != py.k ? py.k < px.k : py.l < px.l) { ++w; continue; }
-                if (dl[px.k].s != dl[px.l].s) { st.C2 += px.N * py.N; st.CQ2 += px.NQ * py.NQ; }
-                ++u; ++w;
-            }
-        }
         if (!want) {
             score += agg_F(st, c, nullptr, nullptr);
             continue;
@@ -1251,6 +1333,245 @@ void WGdlScorer::scores(const ScoreBatch& batch, std::vector<double>& out) {
         pr_.assign(s, s + R);
         pd_.assign(s + R, s + W);
         out[q] = sweep(false, nullptr, nullptr);
+    }
+}
+
+// ---------------------------------------------------------------- incremental scores (score_moves)
+//
+// An anchor's value is linear in its parent side's real single sums SK (agg_T is), F = F0 + gSK . tk, where F0 and
+// gSK depend on the anchor's two child parts and the dummies only. The parent sides' sums follow the path entries,
+// tk(k) = ec(k) (tk(parent) + es(k) R(sib(k))), so with G(k) = gSK(anchor at k) + sum over child entries c of
+// ec(c) G(c) the score is sum F0 + sum over entries ec es R(sib) . G. A step recomputes the pass nodes above the moved
+// units' (contracted) leaves (in place: the dummy entries' layout does not depend on the sides), the anchors whose
+// child parts or parent-side dummies changed, G on the paths above them and the terms of the entries whose G or
+// sibling sums changed. Each chunk of trees keeps its own state, so memory stays at a chunk per thread.
+
+bool WGdlScorer::move_costs(double& setup, std::vector<double>& per_unit) const {
+    if (trees_.empty() || ae_.empty()) return false;
+    // A batch bipartition costs one pass over the pass nodes and anchors. Scoring moves first lays out and computes
+    // every chunk (kSetup passes: fitted, the layout costs more than a pass), then per move recomputes the pass nodes
+    // above the unit's leaves (depth summed), about kNode pass nodes each with their anchors and paths, and a dummy's
+    // parent-side anchors.
+    constexpr double kSetup = 8.0, kNode = 2.0, kAnchor = 1.0;   // fitted on SIM200 and SIM500, hybrid
+    const int R = reals(), Dm = dummies();
+    const double pass = static_cast<double>(pn_.size()) + static_cast<double>(ae_.size());
+    setup = kSetup;
+    per_unit.assign(static_cast<size_t>(R) + Dm, 0.0);
+    std::vector<int> depth;
+    for (size_t t = 0; t < trees_.size(); ++t) {
+        const PNode* P = pn_.data() + pn_off_[t];
+        const int n = pn_off_[t + 1] - pn_off_[t];
+        depth.assign(n, 0);
+        for (int i = n - 1; i >= 0; --i) {         // parents after their children
+            const PNode& nd = P[i];
+            if (nd.a >= 0) { depth[nd.a] = depth[nd.b] = depth[i] + 1; continue; }
+            if (nd.kind == 1) per_unit[nd.unit] += kNode * (depth[i] + 1) / pass;
+            else if (nd.kind == 2) per_unit[R + nd.unit] += kNode * (depth[i] + 1) / pass;
+        }
+    }
+    for (const auto& kp : kap_) per_unit[R + kp.first] += kAnchor / pass;
+    return true;
+}
+
+void WGdlScorer::score_moves(const MoveSeq& seq, std::vector<double>& out) {
+    ensure_scratch();
+    const int T = static_cast<int>(trees_.size()), R = reals(), Dm = dummies(), Q = seq.steps(), U = R + Dm;
+    const int chunks = std::max(1, std::min(64, T));
+    const double ks = 2 - kappa_, kv = kappa_;
+    out.assign(Q, 0.0);
+    std::vector<double> cs(static_cast<size_t>(Q) * chunks, 0.0);
+    auto work = [&](int c, int slot) {
+        Scratch& S = *scratch_[slot];
+        if (static_cast<int>(S.loc.size()) < Dm) S.loc.assign(Dm, -1);
+        const int t0 = static_cast<int>(static_cast<long>(T) * c / chunks), t1 = static_cast<int>(static_cast<long>(T) * (c + 1) / chunks);
+        const int pb = pn_off_[t0], np = pn_off_[t1] - pb;
+        const int kb = ke_off_[t0], nk = ke_off_[t1] - kb;
+        const int ab = ae_off_[t0], na = ae_off_[t1] - ab;
+        std::vector<int8_t> pr(R, 0), pd(Dm, 0);
+        // layout: per pass node (chunk index) its tree, parent, anchor (as a child part) and the path entry it is
+        // the sibling part of; the dummy entries; per path entry its parent, children and anchor
+        std::vector<int> ptree(np), ppar(np, -1), pan(np, -1), psib(np, -1), doff(np + 1, 0);
+        std::vector<DEnt> de;
+        for (int t = t0; t < t1; ++t) {
+            const PNode* P = pn_.data() + pn_off_[t];
+            const int base = pn_off_[t] - pb, n = pn_off_[t + 1] - pn_off_[t];
+            for (int i = 0; i < n; ++i) {
+                const PNode& nd = P[i];
+                ptree[base + i] = t;
+                doff[base + i] = static_cast<int>(de.size());
+                if (nd.a < 0) {
+                    if (nd.kind == 2) de.push_back({nd.unit, -1, -1, 0, {0, 0}, {0, 0}});
+                    continue;
+                }
+                ppar[base + nd.a] = ppar[base + nd.b] = base + i;
+                int p = doff[base + nd.a], q = doff[base + nd.b];
+                const int pe = doff[base + nd.a + 1], qe = doff[base + nd.b + 1];
+                while (p < pe || q < qe) {
+                    const int ja = p < pe ? de[p].j : std::numeric_limits<int>::max();
+                    const int jb = q < qe ? de[q].j : std::numeric_limits<int>::max();
+                    const int j = std::min(ja, jb);
+                    const int sa = ja == j ? p++ : -1, sb = jb == j ? q++ : -1;
+                    de.push_back({j, sa, sb, 0, {0, 0}, {0, 0}});
+                }
+            }
+        }
+        doff[np] = static_cast<int>(de.size());
+        std::vector<int> kpar(nk, -1), kanc(nk, -1), kch_off(nk + 1, 0), kch;
+        std::vector<int> akl(na), abase(na), kbase_of(nk);   // per anchor: its path entry; its and a path entry's
+                                                             // tree's first pass node (chunk index)
+        for (int t = t0; t < t1; ++t) {
+            const int base = pn_off_[t] - pb, kbase = ke_off_[t] - kb;
+            for (int q = ke_off_[t]; q < ke_off_[t + 1]; ++q) {
+                const KEnt& k = ke_[q];
+                const int kl = q - kb;
+                kbase_of[kl] = base;
+                if (k.parent >= 0) { kpar[kl] = kbase + k.parent; ++kch_off[kbase + k.parent + 1]; }
+                if (k.sib >= 0) psib[base + k.sib] = kl;
+            }
+            for (int e = ae_off_[t]; e < ae_off_[t + 1]; ++e) {
+                const AEnt& an = ae_[e];
+                pan[base + an.ix] = pan[base + an.iy] = e - ab;
+                kanc[kbase + an.k] = e - ab;
+                akl[e - ab] = kbase + an.k;
+                abase[e - ab] = base;
+            }
+        }
+        for (int k = 0; k < nk; ++k) kch_off[k + 1] += kch_off[k];
+        kch.resize(kch_off[nk]);
+        {
+            std::vector<int> fill(kch_off.begin(), kch_off.end() - 1);
+            for (int k = 0; k < nk; ++k) if (kpar[k] >= 0) kch[fill[kpar[k]]++] = k;
+        }
+        // per unit: its leaves (real units, then dummies), and per dummy the anchors with it on the parent side
+        std::vector<int> uoff(U + 1, 0), uleaf, doffa(Dm + 1, 0), danc;
+        for (int x = 0; x < np; ++x) {
+            const PNode& nd = pn_[pb + x];
+            if (nd.a < 0 && (nd.kind == 1 || nd.kind == 2)) ++uoff[(nd.kind == 1 ? 0 : R) + nd.unit + 1];
+        }
+        for (int u = 0; u < U; ++u) uoff[u + 1] += uoff[u];
+        uleaf.resize(uoff[U]);
+        {
+            std::vector<int> fill(uoff.begin(), uoff.end() - 1);
+            for (int x = 0; x < np; ++x) {
+                const PNode& nd = pn_[pb + x];
+                if (nd.a < 0 && (nd.kind == 1 || nd.kind == 2)) uleaf[fill[(nd.kind == 1 ? 0 : R) + nd.unit]++] = x;
+            }
+        }
+        if (Dm > 0) {
+            for (int e = 0; e < na; ++e) {
+                const int ai = ae_[ab + e].ai;
+                for (int r = koff_[ai]; r < koff_[ai + 1]; ++r) ++doffa[kap_[r].first + 1];
+            }
+            for (int j = 0; j < Dm; ++j) doffa[j + 1] += doffa[j];
+            danc.resize(doffa[Dm]);
+            std::vector<int> fill(doffa.begin(), doffa.end() - 1);
+            for (int e = 0; e < na; ++e) {
+                const int ai = ae_[ab + e].ai;
+                for (int r = koff_[ai]; r < koff_[ai + 1]; ++r) danc[fill[kap_[r].first]++] = e;
+            }
+        }
+        // values
+        std::vector<double> V(static_cast<size_t>(kV) * np), F0(na), gS(2 * static_cast<size_t>(na)), G(2 * static_cast<size_t>(nk)), X(nk, 0.0);
+        auto node = [&](int x) {
+            const int t = ptree[x], base = pn_off_[t] - pb;
+            pass_node(pn_.data() + pn_off_[t], x - base, V.data() + static_cast<size_t>(kV) * base, doff.data() + base,
+                      de.data(), ssr_.data(), pr.data(), pd.data());
+        };
+        const double zero[2] = {0, 0};
+        S.deb = de.data();
+        auto anchor = [&](int e) {                   // F0 and gSK of anchor ab + e
+            const AEnt& an = ae_[ab + e];
+            const int base = abase[e];
+            const int ix = base + an.ix, iy = base + an.iy;
+            const int xr[2] = {doff[ix], doff[ix + 1]}, yr[2] = {doff[iy], doff[iy + 1]};
+            anchor_state(ab + e, &V[static_cast<size_t>(kV) * ix], &V[static_cast<size_t>(kV) * iy], xr, yr, zero, pd.data(), ks, kv, S);
+            TGrad tx, ty;
+            F0[e] = agg_F(S.st, S.c, &tx, &ty);
+            gS[2 * static_cast<size_t>(e)] = tx.SK[0] + ty.SK[0];
+            gS[2 * static_cast<size_t>(e) + 1] = tx.SK[1] + ty.SK[1];
+        };
+        auto gsum = [&](int k) {                     // G of path entry k from its anchor and children
+            double g0 = 0, g1 = 0;
+            if (kanc[k] >= 0) { g0 = gS[2 * static_cast<size_t>(kanc[k])]; g1 = gS[2 * static_cast<size_t>(kanc[k]) + 1]; }
+            for (int q = kch_off[k]; q < kch_off[k + 1]; ++q) {
+                const int ch = kch[q];
+                const double ec = ke_[kb + ch].ec;
+                g0 += ec * G[2 * static_cast<size_t>(ch)];
+                g1 += ec * G[2 * static_cast<size_t>(ch) + 1];
+            }
+            G[2 * static_cast<size_t>(k)] = g0;
+            G[2 * static_cast<size_t>(k) + 1] = g1;
+        };
+        auto xterm = [&](int k) {                    // the entry's term: ec es R(sib) . G
+            const KEnt& ke = ke_[kb + k];
+            if (ke.parent < 0 || ke.sib < 0) return 0.0;
+            const double* xs = &V[static_cast<size_t>(kV) * (kbase_of[k] + ke.sib)];
+            return ke.ec * ke.es * (xs[2] * G[2 * static_cast<size_t>(k)] + xs[3] * G[2 * static_cast<size_t>(k) + 1]);
+        };
+        double fs = 0, fc = 0, xsum = 0, xc = 0;
+        for (int x = 0; x < np; ++x) node(x);
+        for (int e = 0; e < na; ++e) { anchor(e); nadd(fs, fc, F0[e]); }
+        for (int k = nk - 1; k >= 0; --k) gsum(k);  // children after their parents
+        for (int k = 0; k < nk; ++k) { X[k] = xterm(k); nadd(xsum, xc, X[k]); }
+        // the steps
+        std::vector<unsigned> pmark(np, 0), amark(na, 0), kmark(nk, 0), xmark(nk, 0);   // xmark: term to redo
+        unsigned stamp = 0;
+        std::vector<int> Ud, Ad, Kd, Kx;
+        for (int q = 0; q < Q; ++q) {
+            ++stamp;
+            Ud.clear(); Ad.clear(); Kd.clear(); Kx.clear();
+            for (int e = seq.off[q]; e < seq.off[q + 1]; ++e) {
+                const int u = seq.units[e];
+                if (u < R) pr[u] = static_cast<int8_t>(1 - pr[u]);
+                else pd[u - R] = static_cast<int8_t>(1 - pd[u - R]);
+                for (int l = uoff[u]; l < uoff[u + 1]; ++l)
+                    for (int x = uleaf[l]; x >= 0 && pmark[x] != stamp; x = ppar[x]) {
+                        pmark[x] = stamp;
+                        Ud.push_back(x);
+                    }
+                if (u >= R)
+                    for (int l = doffa[u - R]; l < doffa[u - R + 1]; ++l)
+                        if (amark[danc[l]] != stamp) { amark[danc[l]] = stamp; Ad.push_back(danc[l]); }
+            }
+            std::sort(Ud.begin(), Ud.end());
+            for (int x : Ud) {
+                node(x);
+                if (pan[x] >= 0 && amark[pan[x]] != stamp) { amark[pan[x]] = stamp; Ad.push_back(pan[x]); }
+                if (psib[x] >= 0 && xmark[psib[x]] != stamp) { xmark[psib[x]] = stamp; Kx.push_back(psib[x]); }
+            }
+            for (int e : Ad) {
+                nadd(fs, fc, -F0[e]);
+                anchor(e);
+                nadd(fs, fc, F0[e]);
+                for (int k = akl[e]; k >= 0 && kmark[k] != stamp; k = kpar[k]) {
+                    kmark[k] = stamp;
+                    Kd.push_back(k);
+                    if (xmark[k] != stamp) { xmark[k] = stamp; Kx.push_back(k); }
+                }
+            }
+            // G above the changed anchors (children first)
+            std::sort(Kd.begin(), Kd.end(), std::greater<int>());
+            for (int k : Kd) gsum(k);
+            for (int k : Kx) {
+                nadd(xsum, xc, -X[k]);
+                X[k] = xterm(k);
+                nadd(xsum, xc, X[k]);
+            }
+            cs[static_cast<size_t>(q) * chunks + c] = (fs + fc) + (xsum + xc);
+        }
+    };
+    if (tp_ && chunks > 1) tp_->parallel_for(chunks, work);
+    else for (int c = 0; c < chunks; ++c) work(c, 0);
+    for (int q = 0; q < Q; ++q) {                   // chunk order, as in sweep
+        double x = 0;
+        for (int c = 0; c < chunks; ++c) x += cs[static_cast<size_t>(q) * chunks + c];
+        out[q] = x;
+    }
+    pr_.assign(R, 0);
+    pd_.assign(Dm, 0);
+    for (int u : seq.units) {
+        if (u < R) pr_[u] = static_cast<int8_t>(1 - pr_[u]);
+        else pd_[u - R] = static_cast<int8_t>(1 - pd_[u - R]);
     }
 }
 

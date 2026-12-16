@@ -9,7 +9,7 @@
 // 1 / (nested coefficient over the species present at u) for a taxon under a dummy, where the species present at
 // u are those below u and in the sibling subtrees of the speciation nodes on the path from u to the root
 // (Java DummyTaxon.calcDivCoeffsWithAbsentTaxa). It then checks the score (kappa 1 and 0), every real and dummy
-// gain (by moving the unit and recomputing), batch scores and swaps; the two children of the bipartition, set up
+// gain (by moving the unit and recomputing), batch scores, swaps and scores along sequences of moves; the two children of the bipartition, set up
 // from the parent's active anchors, the same way (and with the same active anchors as from all anchors); and on
 // complete single-copy trees that GdlScorer equals Scorer (the wQFM-TREE objective).
 //
@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
             trees.push_back(random_tree(single ? n : uni(4, 13), n, single));
             spec.push_back(disco_tag(trees.back(), n));
         }
-        const GdlData data = build_gdl_data(trees, spec, n);
+        const GdlData data = build_gdl_data(trees, spec, n, nullptr, true);
         DummyPool pool;
         const Units u = random_units(n, pool, trial % 7 == 0);
         debug = std::getenv("GDL_DEBUG") && std::stoi(std::getenv("GDL_DEBUG")) == trial;
@@ -379,6 +379,35 @@ int main(int argc, char** argv) {
         auto fail = [&](const std::string& what, double got, double want) {
             if (fails < 15) std::printf("trial %d (n=%d, k=%d, R=%d, D=%d): %s: got %.12g, want %.12g\n", trial, n, k, R, D, what.c_str(), got, want);
             ++fails;
+        };
+        // scores along a random sequence of real and dummy moves (score_moves) from all units on side 0, at kappa 1
+        // and 0.5; afterwards the scorer holds the last bipartition
+        auto check_moves = [&](GdlScorer& g, const Units& gu, const std::string& who) {
+            const int gR = g.reals(), gD = g.dummies();
+            for (const double kap : {1.0, 0.5}) {
+                MoveSeq ms;
+                std::vector<int> cur(gR + gD, 0);
+                std::vector<double> want;
+                for (int q = 0; q < 6; ++q) {
+                    for (int y = 0; y < gR + gD; ++y)
+                        if (uni(0, q == 0 ? 1 : 3) == 0) { ms.units.push_back(y); cur[y] ^= 1; }
+                    ms.off.push_back(static_cast<int>(ms.units.size()));
+                    const SatVio m = brute(trees, spec, n, gu, pool, cur);
+                    want.push_back((2 - kap) * m.sat - kap * m.vio);
+                }
+                g.set_kappa(kap);
+                std::vector<double> got;
+                g.score_moves(ms, got);
+                for (int q = 0; q < ms.steps(); ++q) {
+                    ++checks;
+                    if (!close(got[q], want[q], g.scale())) fail(who + " moves step " + std::to_string(q), got[q], want[q]);
+                }
+                bool held = close(g.score(), want.back(), g.scale());
+                for (int y = 0; y < gR + gD; ++y) held = held && (y < gR ? g.part_real(y) : g.part_dummy(y - gR)) == cur[y];
+                ++checks;
+                if (!held) fail(who + " moves: state afterwards", g.score(), want.back());
+                g.set_kappa(1);
+            }
         };
         ++checks;
         if (!close(s1, ref, sc.scale())) fail("score", s1, ref);
@@ -421,6 +450,7 @@ int main(int argc, char** argv) {
             ++checks;
             if (!close(out[q], m.sat - m.vio, sc.scale())) fail("batch " + std::to_string(q), out[q], m.sat - m.vio);
         }
+        check_moves(sc, u, "parent");
         // the two children of the bipartition `side`, as Search divides: set up from this scorer's active anchors
         // (setup_child) they must keep the same anchors as a set-up from all anchors (an anchor dropped here has no
         // class in the child either), and score and gain as the reference
@@ -466,6 +496,7 @@ int main(int argc, char** argv) {
                 ++checks;
                 if (!close(got, want, ch.scale())) fail("child " + std::to_string(s) + " gain " + std::to_string(y), got, want);
             }
+            check_moves(ch, cu, "child " + std::to_string(s));
         }
         if (single) {
             // the same trees as an unrooted single-copy forest: the wQFM-TREE objective must agree

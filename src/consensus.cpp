@@ -162,15 +162,14 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
     MoveSeq seq;
     std::vector<int> step_of;
     bool by_moves = false;
-    const double move_cost = candidates || tqmc || power_ != 0 || moves_ < 0 ? -1.0 : scorer.move_cost();
-    if (move_cost >= 0 && !order.empty()) {
+    double move_setup = 0;
+    std::vector<double> move_cost;
+    if (!candidates && !tqmc && power_ == 0 && moves_ >= 0 && !order.empty() && scorer.move_costs(move_setup, move_cost)) {
         step_of.assign(N, -1);
         moves_small_to_large(is_cand, real_index, dw, R, D, seq, step_of);
-        long real_moves = 0, dummy_moves = 0;
-        for (int u : seq.units) ++(u < R ? real_moves : dummy_moves);
-        // a dummy move touches the paths of all its taxa's clusters: counted as kDummyMove real moves
-        constexpr double kDummyMove = 8;
-        by_moves = moves_ > 0 || 1 + move_cost * (static_cast<double>(real_moves) + kDummyMove * dummy_moves) < static_cast<double>(order.size());
+        double cost = move_setup;
+        for (int u : seq.units) cost += move_cost[u];
+        by_moves = moves_ > 0 || cost < static_cast<double>(order.size());
     }
     for (int c : order) {
         if (by_moves) {

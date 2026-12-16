@@ -10,7 +10,7 @@
 // exp(-C * total length of its four pendant paths). A class counts the mean of its members' weights times its
 // species' locus-aware weights (as in gdl_brute_check), if its species are in four distinct units. Checked to 1e-9
 // (relative): the score (kappa 1 and 0), every real and dummy gain (by moving the unit and recomputing), batch
-// scores, a swap; identical results with 1 and 3 threads; with supports 1 and lengths 0 (and with weighting off) the
+// scores, a swap, the incremental scores of a move sequence (kappa 1 and 0.5); identical results with 1 and 3 threads; with supports 1 and lengths 0 (and with weighting off) the
 // unweighted GdlScorer; and on complete single-copy trees with every support present, WScorer.
 #include <algorithm>
 #include <cmath>
@@ -358,6 +358,51 @@ int main(int argc, char** argv) {
             const SatVio m = brute(trees, spec, n, u, pool, parts[qq], o);
             ++checks;
             if (!close(outv[qq], m.sat - m.vio, sc.scale())) fail(trial, "batch " + std::to_string(qq), outv[qq], m.sat - m.vio);
+        }
+        // incremental scores of a move sequence from all units on side 0 (kappa 1 and 0.5), the state it leaves,
+        // and the same bitwise with the other thread setting
+        for (const double kap : {1.0, 0.5}) {
+            MoveSeq ms;
+            std::vector<std::vector<int>> at;
+            std::vector<int> cur(R + D, 0);
+            for (int st = 0; st < 6; ++st) {
+                const int moves = uni(1, std::min(3, R + D));
+                for (int mm = 0; mm < moves; ++mm) {
+                    const int y = uni(0, R + D - 1);
+                    if (std::find(ms.units.begin() + ms.off.back(), ms.units.end(), y) != ms.units.end()) continue;
+                    ms.units.push_back(y);
+                    cur[y] ^= 1;
+                }
+                ms.off.push_back(static_cast<int>(ms.units.size()));
+                at.push_back(cur);
+            }
+            double setup_cost;
+            std::vector<double> unit_cost;
+            if (!sc.move_costs(setup_cost, unit_cost)) continue;   // nothing scored
+            sc.set_kappa(kap);
+            std::vector<double> mv;
+            sc.score_moves(ms, mv);
+            for (int st = 0; st < ms.steps(); ++st) {
+                const SatVio m = brute(trees, spec, n, u, pool, at[st], o);
+                const double want = (2 - kap) * m.sat - kap * m.vio;
+                ++checks;
+                if (!close(mv[st], want, sc.scale())) fail(trial, "moves step " + std::to_string(st) + " kappa " + std::to_string(kap), mv[st], want);
+            }
+            {
+                const SatVio m = brute(trees, spec, n, u, pool, at.back(), o);
+                ++checks;
+                const double want = (2 - kap) * m.sat - kap * m.vio;
+                if (!close(sc.score(), want, sc.scale())) fail(trial, "after moves", sc.score(), want);
+            }
+            WGdlScorer s5(S.data, S.geom);
+            s5.set_pool(trial % 2 ? nullptr : &tp);
+            s5.setup(u.sp, pool);
+            s5.set_kappa(kap);
+            std::vector<double> mv5;
+            s5.score_moves(ms, mv5);
+            ++checks;
+            if (mv5 != mv) fail(trial, "moves: 1 vs 3 threads differ", mv5.empty() ? 0 : mv5.back(), mv.back());
+            sc.set_kappa(1);
         }
         // supports 1 and lengths 0, and weighting off: the unweighted GdlScorer
         for (int variant = 0; variant < 2; ++variant) {

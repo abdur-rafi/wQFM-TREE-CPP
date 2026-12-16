@@ -615,27 +615,16 @@ double WScorer::binary_node(int v, const int8_t* pd, bool keep, Scratch& S) {
 // One tree: the discounted real weights below each node, then the top-branch sums (top-down), then
 // bottom-up the values and contribution of every node (kept per node, with gradients and their
 // subtree sums, when `keep`). Returns the tree's score.
-double WScorer::tree_pass(int g, const int8_t* pr, const int8_t* pd, bool keep, Scratch& S) {
+double WScorer::tree_pass(int g, const int8_t* pr, const int8_t* pd, bool keep, Scratch& S, bool real_top) {
     const SubForest& C = *C_;
     const int b = C.tree_off[g], e = C.tree_off[g + 1];
-    for (int v = b; v < e; ++v) {
-        NodeVals& nv = nv_[v];
-        const int cb = C.child_off[v], ce = C.child_off[v + 1];
-        if (cb == ce) {
-            nv.rA = nv.rB = 0;
-            if (C.leaf_real[v] >= 0) (pr[C.leaf_real[v]] == 0 ? nv.rA : nv.rB) = 1;
-            continue;
-        }
-        double rA = 0, rB = 0;
-        for (int k = cb; k < ce; ++k) { const int c = C.children[k]; rA += ef_[c] * nv_[c].rA; rB += ef_[c] * nv_[c].rB; }
-        nv.rA = rA; nv.rB = rB;
-    }
+    for (int v = b; v < e; ++v) real_sums(v, pr);
     // top branch: r_top(v) = e_v (r_top(p) + r(p) - e_v r(v)), then the dummies on each side
     const int pb = pres_off_[g], dt = pres_off_[g + 1] - pb;
     for (int v = e - 1; v >= b; --v) {
         if (C.child_off[v + 1] == C.child_off[v]) continue;
         const int p = C.parent[v];
-        if (p < 0) { rAtop_[v] = rBtop_[v] = 0; }
+        if (p < 0 || !real_top) { rAtop_[v] = rBtop_[v] = 0; }
         else {
             const double ev = ef_[v];
             rAtop_[v] = ev * (rAtop_[p] + nv_[p].rA - ev * nv_[v].rA);
@@ -648,86 +637,104 @@ double WScorer::tree_pass(int g, const int8_t* pr, const int8_t* pd, bool keep, 
         bTop_[v] = bt;
     }
     double s = 0;
-    for (int v = b; v < e; ++v) {
-        NodeVals& nv = nv_[v];
-        const int cb = C.child_off[v], D = C.child_off[v + 1] - cb;
-        if (D == 0) {
-            nv.a = nv.rA; nv.b = nv.rB;
-            if (C.leaf_dummy[v] >= 0) (pd[C.leaf_dummy[v]] == 0 ? nv.a : nv.b) = C.leaf_w[v];
-            nv.PA = nv.KA = nv.PB = nv.KB = nv.M = nv.KM = 0;
-            for (int t = dl_off_[v]; t < dl_off_[v + 1]; ++t) mk_[t] = kmk_[t] = 0;   // a leaf has no pairs
-            if (keep) GA_[v] = GB_[v] = 0;
-            continue;
-        }
-        if (D == 2 && dl_off_[v + 1] == dl_off_[v]) {   // binary, no dummy below: node_values and
-            const int c0 = C.children[cb], c1 = C.children[cb + 1];   // node_contrib in closed form
-            const NodeVals& v0 = nv_[c0];
-            const NodeVals& v1 = nv_[c1];
-            const double e0 = ef_[c0], e1 = ef_[c1], d0 = df_[c0], d1 = df_[c1];
-            const double a0 = e0 * v0.a, a1 = e1 * v1.a, a2 = aTop_[v];
-            const double b0 = e0 * v0.b, b1 = e1 * v1.b, b2 = bTop_[v];
-            const double PA0 = v0.PA, PA1 = v1.PA, KA0 = d0 * v0.KA, KA1 = d1 * v1.KA;
-            const double PB0 = v0.PB, PB1 = v1.PB, KB0 = d0 * v0.KB, KB1 = d1 * v1.KB;
-            const double M0 = v0.M, M1 = v1.M, KM0 = d0 * v0.KM, KM1 = d1 * v1.KM;
-            const double oPA = a0 * a1, oPB = b0 * b1, oM = a0 * b1 + a1 * b0;   // pairs split at v
-            nv.a = nv.rA; nv.b = nv.rB;
-            nv.PA = oPA + PA0 + PA1; nv.KA = oPA + KA0 + KA1;
-            nv.PB = oPB + PB0 + PB1; nv.KB = oPB + KB0 + KB1;
-            nv.M = oM + M0 + M1; nv.KM = oM + KM0 + KM1;
-            // per branch: A-pairs and B-pairs between the other two branches, and mixed pairs there
-            const double An0 = a1 * a2, An1 = a0 * a2, Bn0 = b1 * b2, Bn1 = b0 * b2;
-            const double Anp0 = a1 * b2 + a2 * b1, Anp1 = a0 * b2 + a2 * b0;
-            const double w0 = M0 - KM0, w1 = M1 - KM1;
-            const double cv = PA0 * PB1 + PA1 * PB0 - (KA0 * KB1 + KA1 * KB0)
-                            + (PB0 - KB0) * An0 + (PA0 - KA0) * Bn0 + (PB1 - KB1) * An1 + (PA1 - KA1) * Bn1
-                            - (M0 * M1 - KM0 * KM1 + w0 * Anp0 + w1 * Anp1);
-            s += cv;
-            if (!keep) continue;
-            c_[v] = cv;
-            pp_[v] = 0;
-            double* g0 = &ge_[static_cast<size_t>(c0) * 8];
-            double* g1 = &ge_[static_cast<size_t>(c1) * 8];
-            g0[0] = (PB1 - KB1) * a2 - w1 * b2;
-            g1[0] = (PB0 - KB0) * a2 - w0 * b2;
-            g0[1] = (PA1 - KA1) * b2 - w1 * a2;
-            g1[1] = (PA0 - KA0) * b2 - w0 * a2;
-            g0[2] = PB1 + Bn0;  g1[2] = PB0 + Bn1;
-            g0[3] = -KB1 - Bn0; g1[3] = -KB0 - Bn1;
-            g0[4] = PA1 + An0;  g1[4] = PA0 + An1;
-            g0[5] = -KA1 - An0; g1[5] = -KA0 - An1;
-            g0[6] = -(M1 + Anp0); g1[6] = -(M0 + Anp1);
-            g0[7] = KM1 + Anp0;   g1[7] = KM0 + Anp1;
-            ga_[v] = (PB0 - KB0) * a1 - w0 * b1 + (PB1 - KB1) * a0 - w1 * b0;
-            gb_[v] = (PA0 - KA0) * b1 - w0 * a1 + (PA1 - KA1) * b0 - w1 * a0;
-            GA_[v] = ga_[v] + e0 * GA_[c0] + e1 * GA_[c1];
-            GB_[v] = gb_[v] + e0 * GB_[c0] + e1 * GB_[c1];
-            continue;
-        }
-        if (D == 2) { s += binary_node(v, pd, keep, S); continue; }
-        branch_values(v, pd, S);
-        node_values(v, pd, S, nv);
-        const double cv = node_contrib(v, pd, S, keep);
-        s += cv;
-        if (!keep) continue;
-        c_[v] = cv;
-        pp_[v] = S.pairPart;
-        const int L = S.L;
-        ga_[v] = S.gA[D]; gb_[v] = S.gB[D];
-        double GA = ga_[v], GB = gb_[v];
-        for (int i = 0; i < D; ++i) {
-            const int c = C.children[cb + i];
-            double* gr = &ge_[static_cast<size_t>(c) * 8];
-            gr[0] = S.gA[i]; gr[1] = S.gB[i]; gr[2] = S.gPA[i]; gr[3] = S.gKA[i]; gr[4] = S.gPB[i]; gr[5] = S.gKB[i]; gr[6] = S.gM[i]; gr[7] = S.gKM[i];
-            GA += ef_[c] * GA_[c]; GB += ef_[c] * GB_[c];
-        }
-        for (int p = 0; p < L; ++p)
-            for (int i = 0; i < D; ++i) {
-                gmk_[gmk_off_[v] + static_cast<size_t>(p) * D + i] = S.gMk[static_cast<size_t>(p) * D + i];
-                gkmk_[gmk_off_[v] + static_cast<size_t>(p) * D + i] = S.gKMk[static_cast<size_t>(p) * D + i];
-            }
-        GA_[v] = GA; GB_[v] = GB;
-    }
+    for (int v = b; v < e; ++v) s += node_pass(v, pd, keep, S);
     return s;
+}
+
+void WScorer::real_sums(int v, const int8_t* pr) {
+    const SubForest& C = *C_;
+    NodeVals& nv = nv_[v];
+    const int cb = C.child_off[v], ce = C.child_off[v + 1];
+    if (cb == ce) {
+        nv.rA = nv.rB = 0;
+        if (C.leaf_real[v] >= 0) (pr[C.leaf_real[v]] == 0 ? nv.rA : nv.rB) = 1;
+        return;
+    }
+    double rA = 0, rB = 0;
+    for (int k = cb; k < ce; ++k) { const int c = C.children[k]; rA += ef_[c] * nv_[c].rA; rB += ef_[c] * nv_[c].rB; }
+    nv.rA = rA; nv.rB = rB;
+}
+
+// Node v's values (from its children's) and contribution, with its top branch's sums as aTop_, bTop_ hold
+// them (and with `keep`, its gradients and their subtree sums).
+double WScorer::node_pass(int v, const int8_t* pd, bool keep, Scratch& S) {
+    const SubForest& C = *C_;
+    NodeVals& nv = nv_[v];
+    const int cb = C.child_off[v], D = C.child_off[v + 1] - cb;
+    if (D == 0) {
+        nv.a = nv.rA; nv.b = nv.rB;
+        if (C.leaf_dummy[v] >= 0) (pd[C.leaf_dummy[v]] == 0 ? nv.a : nv.b) = C.leaf_w[v];
+        nv.PA = nv.KA = nv.PB = nv.KB = nv.M = nv.KM = 0;
+        for (int t = dl_off_[v]; t < dl_off_[v + 1]; ++t) mk_[t] = kmk_[t] = 0;   // a leaf has no pairs
+        if (keep) GA_[v] = GB_[v] = 0;
+        return 0;
+    }
+    if (D == 2 && dl_off_[v + 1] == dl_off_[v]) {   // binary, no dummy below: node_values and
+        const int c0 = C.children[cb], c1 = C.children[cb + 1];   // node_contrib in closed form
+        const NodeVals& v0 = nv_[c0];
+        const NodeVals& v1 = nv_[c1];
+        const double e0 = ef_[c0], e1 = ef_[c1], d0 = df_[c0], d1 = df_[c1];
+        const double a0 = e0 * v0.a, a1 = e1 * v1.a, a2 = aTop_[v];
+        const double b0 = e0 * v0.b, b1 = e1 * v1.b, b2 = bTop_[v];
+        const double PA0 = v0.PA, PA1 = v1.PA, KA0 = d0 * v0.KA, KA1 = d1 * v1.KA;
+        const double PB0 = v0.PB, PB1 = v1.PB, KB0 = d0 * v0.KB, KB1 = d1 * v1.KB;
+        const double M0 = v0.M, M1 = v1.M, KM0 = d0 * v0.KM, KM1 = d1 * v1.KM;
+        const double oPA = a0 * a1, oPB = b0 * b1, oM = a0 * b1 + a1 * b0;   // pairs split at v
+        nv.a = nv.rA; nv.b = nv.rB;
+        nv.PA = oPA + PA0 + PA1; nv.KA = oPA + KA0 + KA1;
+        nv.PB = oPB + PB0 + PB1; nv.KB = oPB + KB0 + KB1;
+        nv.M = oM + M0 + M1; nv.KM = oM + KM0 + KM1;
+        // per branch: A-pairs and B-pairs between the other two branches, and mixed pairs there
+        const double An0 = a1 * a2, An1 = a0 * a2, Bn0 = b1 * b2, Bn1 = b0 * b2;
+        const double Anp0 = a1 * b2 + a2 * b1, Anp1 = a0 * b2 + a2 * b0;
+        const double w0 = M0 - KM0, w1 = M1 - KM1;
+        const double cv = PA0 * PB1 + PA1 * PB0 - (KA0 * KB1 + KA1 * KB0)
+                        + (PB0 - KB0) * An0 + (PA0 - KA0) * Bn0 + (PB1 - KB1) * An1 + (PA1 - KA1) * Bn1
+                        - (M0 * M1 - KM0 * KM1 + w0 * Anp0 + w1 * Anp1);
+        if (!keep) return cv;
+        c_[v] = cv;
+        pp_[v] = 0;
+        double* g0 = &ge_[static_cast<size_t>(c0) * 8];
+        double* g1 = &ge_[static_cast<size_t>(c1) * 8];
+        g0[0] = (PB1 - KB1) * a2 - w1 * b2;
+        g1[0] = (PB0 - KB0) * a2 - w0 * b2;
+        g0[1] = (PA1 - KA1) * b2 - w1 * a2;
+        g1[1] = (PA0 - KA0) * b2 - w0 * a2;
+        g0[2] = PB1 + Bn0;  g1[2] = PB0 + Bn1;
+        g0[3] = -KB1 - Bn0; g1[3] = -KB0 - Bn1;
+        g0[4] = PA1 + An0;  g1[4] = PA0 + An1;
+        g0[5] = -KA1 - An0; g1[5] = -KA0 - An1;
+        g0[6] = -(M1 + Anp0); g1[6] = -(M0 + Anp1);
+        g0[7] = KM1 + Anp0;   g1[7] = KM0 + Anp1;
+        ga_[v] = (PB0 - KB0) * a1 - w0 * b1 + (PB1 - KB1) * a0 - w1 * b0;
+        gb_[v] = (PA0 - KA0) * b1 - w0 * a1 + (PA1 - KA1) * b0 - w1 * a0;
+        GA_[v] = ga_[v] + e0 * GA_[c0] + e1 * GA_[c1];
+        GB_[v] = gb_[v] + e0 * GB_[c0] + e1 * GB_[c1];
+        return cv;
+    }
+    if (D == 2) return binary_node(v, pd, keep, S);
+    branch_values(v, pd, S);
+    node_values(v, pd, S, nv);
+    const double cv = node_contrib(v, pd, S, keep);
+    if (!keep) return cv;
+    c_[v] = cv;
+    pp_[v] = S.pairPart;
+    const int L = S.L;
+    ga_[v] = S.gA[D]; gb_[v] = S.gB[D];
+    double GA = ga_[v], GB = gb_[v];
+    for (int i = 0; i < D; ++i) {
+        const int c = C.children[cb + i];
+        double* gr = &ge_[static_cast<size_t>(c) * 8];
+        gr[0] = S.gA[i]; gr[1] = S.gB[i]; gr[2] = S.gPA[i]; gr[3] = S.gKA[i]; gr[4] = S.gPB[i]; gr[5] = S.gKB[i]; gr[6] = S.gM[i]; gr[7] = S.gKM[i];
+        GA += ef_[c] * GA_[c]; GB += ef_[c] * GB_[c];
+    }
+    for (int p = 0; p < L; ++p)
+        for (int i = 0; i < D; ++i) {
+            gmk_[gmk_off_[v] + static_cast<size_t>(p) * D + i] = S.gMk[static_cast<size_t>(p) * D + i];
+            gkmk_[gmk_off_[v] + static_cast<size_t>(p) * D + i] = S.gKMk[static_cast<size_t>(p) * D + i];
+        }
+    GA_[v] = GA; GB_[v] = GB;
+    return cv;
 }
 
 // All real-taxon gains of tree g, after tree_pass with `keep`. For a taxon t moving from A to B, a
@@ -1236,6 +1243,149 @@ double WScorer::gains(std::vector<double>& real_gain_out, std::vector<double>& d
         for (int j = 0; j < d_; ++j) dummy_gain[j] += rg[R_ + j];
     }
     return s;
+}
+
+// ---------------------------------------------------------------- incremental scores (score_moves)
+
+namespace {
+// compensated (Neumaier) summation: the sums see many removals and re-additions of the same terms
+inline void wadd(double& s, double& c, double x) {
+    const double t = s + x;
+    c += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+    s = t;
+}
+}  // namespace
+
+double WScorer::x_term(int v) const {
+    const SubForest& C = *C_;
+    const NodeVals& nv = nv_[v];
+    double x = 0;
+    for (int k = C.child_off[v]; k < C.child_off[v + 1]; ++k) {
+        const int c = C.children[k];
+        const double ec = ef_[c];
+        x += (nv.rA - ec * nv_[c].rA) * ec * GA_[c] + (nv.rB - ec * nv_[c].rB) * ec * GB_[c];
+    }
+    return x;
+}
+
+bool WScorer::move_costs(double& setup, std::vector<double>& per_unit) const {
+    if (!C_ || C_->nodes() == 0) return false;
+    const SubForest& C = *C_;
+    const int N = C.nodes();
+    // A step recomputes the nodes above the moved real taxa's leaves (their depth summed over the trees), each
+    // about kNode nodes of a batch pass (with gradients), and every tree that holds a moved dummy.
+    constexpr double kSetup = 6.0, kNode = 3.0;     // fitted on 2,000 taxa, 1,000 estimated gene trees, hybrid
+    std::vector<int> depth(N, 0);
+    double real_depth = 0;
+    for (int v = N - 1; v >= 0; --v) {               // parents have larger ids
+        depth[v] = C.parent[v] < 0 ? 0 : depth[C.parent[v]] + 1;
+        if (C.leaf_real[v] >= 0) real_depth += depth[v];
+    }
+    setup = kSetup;
+    per_unit.assign(static_cast<size_t>(R_) + d_, 0.0);
+    std::fill(per_unit.begin(), per_unit.begin() + R_, R_ > 0 ? kNode * real_depth / R_ / N : 0.0);
+    for (int g = 0; g < C.k; ++g) {
+        const double share = static_cast<double>(C.tree_off[g + 1] - C.tree_off[g]) / N;
+        for (int q = pres_off_[g]; q < pres_off_[g + 1]; ++q) per_unit[R_ + pres_[q]] += share;
+    }
+    return true;
+}
+
+void WScorer::score_moves(const MoveSeq& seq, std::vector<double>& out) {
+    const SubForest& C = *C_;
+    const int Q = seq.steps(), Cn = static_cast<int>(chunk_.size()) - 1, N = C.nodes(), R = R_;
+    out.assign(Q, 0.0);
+    if (Q > 0) {
+        mv_mark_.assign(N, 0);
+        std::vector<double> term(N, 0.0);         // per internal node: c0 + X, as added to its chunk's sum
+        batch_score_.assign(static_cast<size_t>(Q) * Cn, 0.0);
+        run_chunks([&](int c, int slot) {
+            Scratch& S = scratch_[slot];
+            const int g0 = chunk_[c], g1 = chunk_[c + 1];
+            std::vector<int8_t> pr(R, 0), pd(d_, 0);
+            std::vector<char> dmoved(d_, 0), whole(g1 - g0, 0);
+            std::vector<int> U;
+            double s = 0, comp = 0;
+            unsigned* mark = mv_mark_.data();
+            unsigned stamp = 0;
+            auto add_tree = [&](int g) {
+                for (int v = C.tree_off[g]; v < C.tree_off[g + 1]; ++v)
+                    if (C.child_off[v + 1] > C.child_off[v]) {
+                        term[v] = c_[v] + x_term(v);
+                        wadd(s, comp, term[v]);
+                    }
+            };
+            auto remove_tree = [&](int g) {
+                for (int v = C.tree_off[g]; v < C.tree_off[g + 1]; ++v)
+                    if (C.child_off[v + 1] > C.child_off[v]) wadd(s, comp, -term[v]);
+            };
+            for (int g = g0; g < g1; ++g) {
+                tree_pass(g, pr.data(), pd.data(), true, S, false);
+                add_tree(g);
+            }
+            for (int q = 0; q < Q; ++q) {
+                const int ub = seq.off[q], ue = seq.off[q + 1];
+                bool anyd = false;
+                for (int e = ub; e < ue; ++e)
+                    if (seq.units[e] >= R) { dmoved[seq.units[e] - R] = 1; anyd = true; }
+                if (anyd)
+                    for (int g = g0; g < g1; ++g)
+                        for (int t = pres_off_[g]; t < pres_off_[g + 1] && !whole[g - g0]; ++t) whole[g - g0] = dmoved[pres_[t]];
+                ++stamp;
+                U.clear();
+                for (int e = ub; e < ue; ++e) {
+                    const int u = seq.units[e];
+                    if (u >= R) continue;
+                    for (int g = g0; g < g1; ++g) {
+                        if (whole[g - g0]) continue;
+                        for (int x = C.real_leaf[static_cast<size_t>(g) * R + u]; x >= 0 && mark[x] != stamp; x = C.parent[x]) {
+                            mark[x] = stamp;
+                            U.push_back(x);
+                        }
+                    }
+                }
+                std::sort(U.begin(), U.end());
+                for (int v : U)
+                    if (C.child_off[v + 1] > C.child_off[v]) wadd(s, comp, -term[v]);
+                for (int g = g0; g < g1; ++g)
+                    if (whole[g - g0]) remove_tree(g);
+                for (int e = ub; e < ue; ++e) {
+                    const int u = seq.units[e];
+                    if (u < R) pr[u] = static_cast<int8_t>(1 - pr[u]);
+                    else pd[u - R] = static_cast<int8_t>(1 - pd[u - R]);
+                }
+                // the other trees' dummies did not move: their top sums (the dummies' weights) stand
+                for (int v : U) real_sums(v, pr.data());
+                for (int v : U) {
+                    node_pass(v, pd.data(), true, S);
+                    if (C.child_off[v + 1] > C.child_off[v]) {
+                        term[v] = c_[v] + x_term(v);
+                        wadd(s, comp, term[v]);
+                    }
+                }
+                for (int g = g0; g < g1; ++g)
+                    if (whole[g - g0]) {
+                        tree_pass(g, pr.data(), pd.data(), true, S, false);
+                        add_tree(g);
+                        whole[g - g0] = 0;
+                    }
+                if (anyd) std::fill(dmoved.begin(), dmoved.end(), 0);
+                batch_score_[static_cast<size_t>(q) * Cn + c] = s + comp;
+            }
+        });
+        for (int q = 0; q < Q; ++q) {               // chunk order, as in score()
+            double x = 0;
+            for (int c = 0; c < Cn; ++c) x += batch_score_[static_cast<size_t>(q) * Cn + c];
+            out[q] = x;
+        }
+    }
+    std::vector<unsigned>().swap(mv_mark_);
+    part_r_.assign(R, 0);
+    part_d_.assign(d_, 0);
+    for (int u : seq.units) {
+        if (u < R) part_r_[u] = static_cast<int8_t>(1 - part_r_[u]);
+        else part_d_[u - R] = static_cast<int8_t>(1 - part_d_[u - R]);
+    }
 }
 
 }  // namespace wqfm

@@ -155,10 +155,11 @@ public:
     virtual const int8_t* part_d_data() const = 0;
     virtual int reals() const = 0;
     virtual int dummies() const = 0;
-    // Scoring a MoveSeq at about the cost of its moves instead of one pass over the trees per step:
-    // move_cost() estimates the cost of moving one real unit, in passes (< 0: score_moves unsupported).
+    // Scoring a MoveSeq at about the cost of its moves instead of one pass over the trees per step.
+    // move_costs estimates, in passes (one bipartition of a batch each), the cost of setting up (setup) and of
+    // moving each unit (per_unit: the real units, then the dummies); false: score_moves is not supported.
     // score_moves gives the score of every step and leaves the scorer holding the last bipartition.
-    virtual double move_cost() const { return -1; }
+    virtual bool move_costs(double& /*setup*/, std::vector<double>& /*per_unit*/) const { return false; }
     virtual void score_moves(const MoveSeq&, std::vector<double>&) { throw std::logic_error("score_moves: not supported"); }
 };
 
@@ -209,7 +210,7 @@ public:
     // keeps the sums of k over its nodes (times occurrences); a step recomputes k only at the moved units'
     // leaves' ancestors in the shared subtrees, and the score follows from the totals. The values agree with
     // score() to rounding.
-    double move_cost() const;
+    bool move_costs(double& setup, std::vector<double>& per_unit) const;
     void score_moves(const MoveSeq& seq, std::vector<double>& out);
 
     // move a unit to the other side; the totals follow in the next score() or gains(), chunk by chunk
@@ -324,7 +325,7 @@ private:
     std::vector<double> chunk_score_, chunk_gain_, batch_score_;
     std::vector<Scratch> scratch_;
     // score_moves: parents of each node of D_ (built on first use), a per-node stamp, the groups' sums;
-    // per real unit, the number of internal nodes above its leaves in the trees (for move_cost)
+    // per real unit, the number of internal nodes above its leaves in the trees (for move_costs)
     std::vector<int> par_off_, par_, mark_;
     std::vector<IncGroup> inc_;
     double depth_per_real_ = 0;

@@ -1410,13 +1410,18 @@ inline void kadd(double& s, double& c, double x) {
 }
 }  // namespace
 
-double Scorer::move_cost() const {
-    if (forest_only_ || D_.nodes() == 0) return -1;
+bool Scorer::move_costs(double& setup, std::vector<double>& per_unit) const {
+    if (forest_only_ || D_.nodes() == 0) return false;
     // a move recomputes the coefficients of the nodes above the unit's leaves (at most its depth summed over the
-    // trees; shared subtrees merge some of them), each about kMoveNode times the work of a node in a pass
-    // (fitted on 2,000-taxon true and estimated gene trees: near the per-subproblem best choice for 2-8)
-    constexpr double kMoveNode = 2.0;
-    return kMoveNode * depth_per_real_ / D_.nodes();
+    // trees; shared subtrees merge some of them), each about kMoveNode times the work of a node in a pass, and a
+    // dummy move the paths of all its taxa's clusters, counted as kDummyMove real moves (fitted on 2,000-taxon
+    // true and estimated gene trees: near the per-subproblem best choice for kMoveNode 2-8)
+    constexpr double kMoveNode = 2.0, kDummyMove = 8.0;
+    const double real = kMoveNode * depth_per_real_ / D_.nodes();
+    setup = 1;
+    per_unit.assign(static_cast<size_t>(R_) + d_, kDummyMove * real);
+    std::fill(per_unit.begin(), per_unit.begin() + R_, real);
+    return true;
 }
 
 // Node v's f as a polynomial in its group's totals (score_moves): f = k0 + k1 A + k2 B + k3 B^2 + k4 Q with

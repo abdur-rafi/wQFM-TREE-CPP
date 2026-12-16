@@ -73,6 +73,16 @@ public:
     int reals() const override { return R_; }
     int dummies() const override { return d_; }
 
+    // Incremental scores (IScorer::score_moves). A node's contribution is linear in its top branch's sums,
+    // c = c0 + ga aTop + gb bTop, and the real taxa's part of aTop is the sum, over the node's ancestors p, of
+    // the discounted weights in p's other child branches. So the real top terms of all nodes add up, over the
+    // internal nodes p, to X(p) = sum over children c of (rA(p) - e_c rA(c)) e_c GA(c), plus the same for B
+    // (GA: the discounted subtree sums of ga), which depend only on values below p. With the tops reduced to
+    // the dummies' weights, a step recomputes c0, GA and X only above the moved real taxa's leaves; a tree
+    // with a moved dummy is recomputed whole.
+    bool move_costs(double& setup, std::vector<double>& per_unit) const override;
+    void score_moves(const MoveSeq& seq, std::vector<double>& out) override;
+
 private:
     // Bottom-up values of one node: the discounted weights of the real taxa (rA, rB) and of all units
     // (a, b) on each side below it; the valid pair sums anchored at or below it, plain (PA, PB, M) and
@@ -129,7 +139,11 @@ private:
     double node_contrib(int m, const int8_t* pd, Scratch& S, bool grad, bool pairs = true) const;
     double binary_node(int v, const int8_t* pd, bool keep, Scratch& S);
     double pair_term(int p, int q, const double* M, const double* K, Scratch& S) const;
-    double tree_pass(int g, const int8_t* pr, const int8_t* pd, bool keep, Scratch& S);
+    // real_top false: the top branches' sums hold only the dummies' weights (score_moves)
+    double tree_pass(int g, const int8_t* pr, const int8_t* pd, bool keep, Scratch& S, bool real_top = true);
+    void real_sums(int v, const int8_t* pr);                         // node v's rA, rB from its children
+    double node_pass(int v, const int8_t* pd, bool keep, Scratch& S);  // its values and contribution
+    double x_term(int v) const;                                      // score_moves: X(v)
     void gain_pass(int g, const int8_t* pr, const int8_t* pd, double* real_gain, Scratch& S);
     double dummy_change(int g, int tq, int j, Scratch& S);
     double dummy_change_binary(int p, int j, int tk, int from, double xt, Scratch& S, Scratch::PathVals& me);
@@ -175,6 +189,7 @@ private:
     std::vector<int> chunk_;
     std::vector<double> chunk_score_, chunk_gain_, batch_score_;
     std::vector<Scratch> scratch_;
+    std::vector<unsigned> mv_mark_;                     // score_moves: per node, a visit stamp
 };
 
 }  // namespace wqfm

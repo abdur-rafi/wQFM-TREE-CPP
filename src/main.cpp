@@ -44,8 +44,8 @@
 //                 under a dummy taxon of m members by m^(G-1) per level (G = 0: total weight 1);
 //                 --init-kappa K scores the initial-bipartition candidates with K instead
 //   --init-moves auto|on|off  score the initial-bipartition candidates through one sequence of taxon moves
-//                 (unweighted wQFM-TREE; auto: where estimated cheaper than a pass over the trees per candidate,
-//                 typically from a few thousand taxa) or always or never that way; the same bipartitions (testing)
+//                 (every mode but the experimental objectives; auto: where estimated cheaper than a pass over the
+//                 trees per candidate) or always or never that way; the same bipartitions (testing)
 //   --quartets    run wQFM (2020: quartet amalgamation, the algorithm wQFM-TREE derives from) instead of
 //                 wQFM-TREE. -i is then either weighted quartets in wQFM's format ("((a,b),(c,d)); w" per
 //                 line) or gene trees, from which the embedded quartets are counted (weight: the number of
@@ -189,7 +189,7 @@ std::vector<std::pair<int, std::string>> read_order(const std::string& path) {
 // the speciation-driven quartet score (GdlScorer). Leaf labels are species names here.
 void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, const std::string& cons_path,
              const std::string& cons_out_path, const std::string& rooted_out, const std::string& decomp_out, SearchOptions opt,
-             double support_max, double length_scale, double support_power, double support_default,
+             double support_max, double length_scale, double support_power, double support_default, int init_moves,
              const std::function<void(const std::string&)>& log, std::chrono::steady_clock::time_point t0) {
     const bool class_mean = opt.weighting != 0;
     const bool weighted = opt.weighting & 1;   // supports are used
@@ -254,7 +254,8 @@ void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, c
         for (const auto& t : flat) o << newick(t, species) << "\n";
     }
     std::vector<std::vector<int>> node_anchor;
-    const GdlData data = build_gdl_data(rooted, tags, n, class_mean ? &node_anchor : nullptr);
+    // unweighted: the trees node by node too, for scoring the initial-bipartition candidates through moves
+    const GdlData data = build_gdl_data(rooted, tags, n, class_mean ? &node_anchor : nullptr, !class_mean && init_moves >= 0);
     log(std::to_string(data.speciation_nodes) + " speciation and " + std::to_string(data.duplication_nodes) + " duplication nodes; " +
         std::to_string(data.anchors()) + " distinct speciation tripartitions over " + std::to_string(data.components()) + " species sets");
     WGdlGeometry geom;
@@ -291,6 +292,7 @@ void run_gdl(std::vector<ParsedTree>& gene_trees, const std::string& out_path, c
     std::vector<FamilyTree>().swap(flat);
     if (!cons_out_path.empty()) std::ofstream(cons_out_path) << cons_newick << "\n";
     ConsensusPartitioner cons(parse_newick(cons_newick), species);
+    cons.set_moves(init_moves);
 
     Forest stub;                       // the search needs only the numbers of species and trees from it
     stub.n = n;
@@ -497,7 +499,7 @@ int main(int argc, char** argv) {
                                          "experimental objectives and starts apply to wQFM-TREE only");
             log("GDL mode (wQFM-GDL-T)" + std::string(mode == "auto" ? ": a species occurs more than once in a gene tree" : ""));
             run_gdl(gene_trees, out_path, cons_path, cons_out_path, rooted_out_path, decomp_out_path, opt, support_max, length_scale,
-                    support_power, support_default, log, t0);
+                    support_power, support_default, init_moves, log, t0);
             return 0;
         }
         if (!rooted_out_path.empty() || !decomp_out_path.empty())

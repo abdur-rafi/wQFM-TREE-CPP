@@ -27,6 +27,25 @@ namespace wqfm {
 // multiplicity. (Java's InternalNode key also sorted k in with c0 and c1, merging tripartitions that differ in
 // which set is on the parent side; they score differently, so this is a bug there.)
 struct GdlData {
+    // The trees node by node, for GdlScorer::score_moves (only if build_gdl_data was asked for them): tree g's
+    // nodes are off[g] .. off[g+1]-1, in postorder (children first).
+    struct Nodes {
+        std::vector<int> off;              // empty: not built
+        std::vector<int> parent;           // -1 at a root
+        std::vector<int> child;            // 2 per node (-1 at a leaf)
+        std::vector<int> anchor;           // a speciation node's anchor, else -1
+        std::vector<char> swapped;         // a speciation node whose first child is its anchor's second part (a1)
+        std::vector<int> species;          // a leaf's species, else -1
+        // a duplication node's pieces: the subtrees of its second child that hold the species its first child
+        // lacks (its component's children after the first child's)
+        std::vector<int> piece_off, piece;
+        std::vector<int> leaf_off, leaf;   // per species: its leaves, increasing
+        std::vector<double> depth;         // per species: the nodes above its leaves, summed
+        bool built() const { return !off.empty(); }
+        int count() const { return static_cast<int>(parent.size()); }
+        bool speciation(int v) const { return anchor[v] >= 0; }
+    };
+    Nodes nodes;
     int n = 0;                         // species
     int k = 0;                         // gene-family trees
     std::vector<int> comp_off{0};      // children of component c (>= n) in comp_child[comp_off[c-n] .. comp_off[c-n+1])
@@ -43,9 +62,9 @@ struct GdlData {
 };
 
 // trees: rooted binary family trees (disco_root), spec: their disco_tag flags; n species. node_anchor: if given, per
-// tree and node the anchor (index into a0/a1/ak) of a speciation node, else -1.
+// tree and node the anchor (index into a0/a1/ak) of a speciation node, else -1. with_nodes: also fill GdlData::nodes.
 GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n,
-                       std::vector<std::vector<int>>* node_anchor = nullptr);
+                       std::vector<std::vector<int>>* node_anchor = nullptr, bool with_nodes = false);
 
 class GdlScorer final : public IScorer {
 public:
@@ -73,6 +92,16 @@ public:
     const int8_t* part_d_data() const override { return pd_.data(); }
     int reals() const override { return static_cast<int>(reals_.size()); }
     int dummies() const override { return static_cast<int>(pd_.size()); }
+
+    // Incremental scores (IScorer::score_moves; needs GdlData::nodes). An anchor's score is affine in the real units
+    // on each side of its parent-side part k: f = f0 + h0 rk0 + h1 rk1, f0 and h from its child parts and the
+    // dummies. k is the disjoint union of the sibling subtrees at the speciation nodes above the anchor's node, so
+    // the k terms of all anchors sum to, over the speciation nodes q of the trees, R(one child of q) H(the other),
+    // both ways and both sides: R counts the child's real units (species), H sums h over the active anchors in its
+    // subtree. A real move then changes R, H and the anchors' f0 and h only above the moved species' leaves; a dummy
+    // move also the f0 of the anchors that list it.
+    bool move_costs(double& setup, std::vector<double>& per_unit) const override;
+    void score_moves(const MoveSeq& seq, std::vector<double>& out) override;
 
     int active_anchors() const { return static_cast<int>(an_.size()); }
     // active anchors that differ in what the score sees (local parts and dummy weights); for measurements
@@ -106,6 +135,13 @@ private:
     std::vector<int> rc_;                        // 2 per local component: real units on each side
     std::vector<double> acc_;                    // 2 per local component: pushed real-taxon gain deltas
     std::vector<double> delta_;                  // 6 per active anchor: real move deltas per (part, side)
+    std::vector<int> dummy_ids_;                 // the subproblem's dummies (DummyPool ids)
+    // score_moves: GdlData anchor -> active index (-1 between calls); per tree node: real units per side (R),
+    // H per side, the k-term X of a speciation node (see score_moves) and a visit stamp (released after each call)
+    std::vector<int> aidx_;
+    std::vector<int> mv_r_;
+    std::vector<double> mv_h_, mv_x_;
+    std::vector<unsigned> mv_mark_;
     SubForest empty_;
 };
 

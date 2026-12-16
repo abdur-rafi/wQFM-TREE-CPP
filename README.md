@@ -180,7 +180,16 @@ genes.tre` adds them to this topology if needed.
   count as tied, so the bipartitions and trees are the same (checked on every subproblem of 2,000-taxon
   runs). At 2,000 taxa and 1,000 gene trees on one thread, the step takes 17.9 s instead of 42.8 s on
   true gene trees and 23.8 s instead of 62.1 s on estimated ones; the top-level subproblem's share drops
-  from 14.4 s to 2.6 s. Weighted and GDL mode still score a batch.
+  from 14.4 s to 2.6 s. At 5,000 taxa the step takes 59 s instead of 285 s and the run 417 s instead of
+  649 s; at 10,000 taxa the top-level subproblem's step takes 18 s instead of 392 s.
+  Weighted mode, GDL mode and weighted GDL mode have their own move scorers. In each, a node's or
+  tripartition's value is linear in the sums of its parent side, which change along one path per moved
+  taxon. Weighted mode gains the most: at 2,000 taxa with hybrid weights (estimated gene trees, one
+  thread) the step takes 57 s instead of 365 s, and the run about 710 s instead of 1,017 s. Weighted
+  GDL mode (hybrid) on a SIM500 replicate with 3 extra copies takes 62 s instead of 206 s. Unweighted
+  GDL mode gains little, because its batch pass already runs over subtrees shared by many trees: 18 s
+  instead of 32 s on 1,000 species, 5.5 s instead of 7.3 s on 500, and no change on 1KP or SIM500,
+  where the rule keeps the batch. Every input gave the same tree both ways.
 - **`--resolve-polytomies`.** Resolves gene-tree polytomies arbitrarily before the search, replacing
   the upstream `runResolvingPolytomy.sh` step. It uses DendroPy's deterministic rule
   (`resolve_polytomies()` without a random generator): join a node's first two children under a new
