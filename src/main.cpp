@@ -43,6 +43,9 @@
 //                 satisfied - violated; K = 2a/(1+a): satisfied - a violated), and weight the real taxa
 //                 under a dummy taxon of m members by m^(G-1) per level (G = 0: total weight 1);
 //                 --init-kappa K scores the initial-bipartition candidates with K instead
+//   --init-moves auto|on|off  score the initial-bipartition candidates through one sequence of taxon moves
+//                 (unweighted wQFM-TREE; auto: where estimated cheaper than a pass over the trees per candidate,
+//                 typically from a few thousand taxa) or always or never that way; the same bipartitions (testing)
 //   --quartets    run wQFM (2020: quartet amalgamation, the algorithm wQFM-TREE derives from) instead of
 //                 wQFM-TREE. -i is then either weighted quartets in wQFM's format ("((a,b),(c,d)); w" per
 //                 line) or gene trees, from which the embedded quartets are counted (weight: the number of
@@ -315,6 +318,7 @@ int main(int argc, char** argv) {
     SpeciesMap smap;
     SearchOptions opt;
     bool quiet = false, resolve = false;
+    int init_moves = 0;                          // --init-moves: -1 off, 0 auto, 1 on
     double support_max = -1;                     // --support-scale MAX; < 0: from the data
     double length_scale = 1, support_power = 1;  // --length-scale, --support-power
     double support_default = std::nan("");       // --support-default; NaN: MIN
@@ -347,6 +351,11 @@ int main(int argc, char** argv) {
         else if (arg == "--power") opt.power = std::atof(value().c_str());
         else if (arg == "--dummy-gamma") opt.dummy_gamma = std::atof(value().c_str());
         else if (arg == "--init-kappa") opt.init_kappa = std::atof(value().c_str());
+        else if (arg == "--init-moves") {
+            const std::string v = value();
+            if (v != "auto" && v != "on" && v != "off") throw std::runtime_error("--init-moves: auto, on or off");
+            init_moves = v == "on" ? 1 : v == "off" ? -1 : 0;
+        }
         else if (arg == "--tqmc-alpha") {
             const std::string v = value();
             opt.tqmc = true;
@@ -576,6 +585,7 @@ int main(int argc, char** argv) {
         }
         cons.set_objective(opt.kappa, opt.power);
         cons.set_init_kappa(opt.init_kappa);
+        cons.set_moves(init_moves);
         if (opt.tqmc || opt.weak_alpha) cons.set_tqmc(opt.tqmc_alpha, forest.k, opt.tqmc_dscale, opt.tqmc);
         std::unique_ptr<Trace> trace;
         if (!trace_path.empty()) {

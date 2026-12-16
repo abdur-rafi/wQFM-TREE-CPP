@@ -132,6 +132,8 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
         for (int j = 0; j < D; ++j) part_d[j] = dc[j] >= .5 ? 1 : 0;
     };
 
+    std::vector<int> order;                  // the candidate nodes, in Java's order
+    std::vector<char> is_cand(N, 0);
     for (int v : topo_) {
         double* dv = &dw[static_cast<size_t>(v) * D];
         if (childs_[v].empty()) {
@@ -149,41 +151,70 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
             }
             real_cnt[v] += real_cnt[c];
             if (!((pa > 1 && pb > 1) || (allow_singleton && pa >= 1 && pb >= 1))) continue;
-
-            candidate(c, pr, pd);
-
-            const std::string bits = part_bits(pr, pd);
-            auto it = cache.find(bits);
-            if (it == cache.end()) {
-                // reach this candidate from the previous one: consecutive candidates usually differ in a
-                // few real taxa, and moving those is cheaper than rebuilding (a dummy move costs a full
-                // pass anyway)
-                int diff_r = 0, diff_d = 0;
-                if (!fresh) {
-                    for (int i = 0; i < R; ++i) diff_r += pr[i] != cur_r[i];
-                    for (int j = 0; j < D; ++j) diff_d += pd[j] != cur_d[j];
-                }
-                const bool reset = fresh || diff_d > 0 || diff_r > max_real_moves;
-                batch.reset.push_back(reset);
-                if (!reset)
-                    for (int i = 0; i < R; ++i) if (pr[i] != cur_r[i]) batch.moved.push_back(i);
-                batch.off.push_back(static_cast<int>(batch.moved.size()));
-                batch.sides.insert(batch.sides.end(), pr.begin(), pr.end());
-                batch.sides.insert(batch.sides.end(), pd.begin(), pd.end());
-                cur_r = pr;
-                cur_d = pd;
-                fresh = false;
-                it = cache.emplace(bits, batch.size() - 1).first;
-            }
-            cands.emplace_back(c, it->second);
+            order.push_back(c);
+            is_cand[c] = 1;
         }
+    }
+
+    // Score them through one sequence of moves (Scorer: each step costs about its moved units' paths in the
+    // gene trees) when that is estimated cheaper than a batch of bipartitions (about one pass over the trees
+    // each); both give the same values up to rounding.
+    MoveSeq seq;
+    std::vector<int> step_of;
+    bool by_moves = false;
+    const double move_cost = candidates || tqmc || power_ != 0 || moves_ < 0 ? -1.0 : scorer.move_cost();
+    if (move_cost >= 0 && !order.empty()) {
+        step_of.assign(N, -1);
+        moves_small_to_large(is_cand, real_index, dw, R, D, seq, step_of);
+        long real_moves = 0, dummy_moves = 0;
+        for (int u : seq.units) ++(u < R ? real_moves : dummy_moves);
+        // a dummy move touches the paths of all its taxa's clusters: counted as kDummyMove real moves
+        constexpr double kDummyMove = 8;
+        by_moves = moves_ > 0 || 1 + move_cost * (static_cast<double>(real_moves) + kDummyMove * dummy_moves) < static_cast<double>(order.size());
+    }
+    for (int c : order) {
+        if (by_moves) {
+            cands.emplace_back(c, step_of[c]);
+            continue;
+        }
+        candidate(c, pr, pd);
+
+        const std::string bits = part_bits(pr, pd);
+        auto it = cache.find(bits);
+        if (it == cache.end()) {
+            // reach this candidate from the previous one: consecutive candidates usually differ in a
+            // few real taxa, and moving those is cheaper than rebuilding (a dummy move costs a full
+            // pass anyway)
+            int diff_r = 0, diff_d = 0;
+            if (!fresh) {
+                for (int i = 0; i < R; ++i) diff_r += pr[i] != cur_r[i];
+                for (int j = 0; j < D; ++j) diff_d += pd[j] != cur_d[j];
+            }
+            const bool reset = fresh || diff_d > 0 || diff_r > max_real_moves;
+            batch.reset.push_back(reset);
+            if (!reset)
+                for (int i = 0; i < R; ++i) if (pr[i] != cur_r[i]) batch.moved.push_back(i);
+            batch.off.push_back(static_cast<int>(batch.moved.size()));
+            batch.sides.insert(batch.sides.end(), pr.begin(), pr.end());
+            batch.sides.insert(batch.sides.end(), pd.begin(), pd.end());
+            cur_r = pr;
+            cur_d = pd;
+            fresh = false;
+            it = cache.emplace(bits, batch.size() - 1).first;
+        }
+        cands.emplace_back(c, it->second);
     }
     if (candidates) {
         *candidates = batch.sides;
         return;
     }
     std::vector<double> score;
-    if (tqmc) {                              // 2F (kappa 0) and 2F - T (kappa 1), the unit counts from the sides
+    if (by_moves) {
+        const double k = scorer.kappa();
+        if (init_kappa_ >= 0) scorer.set_kappa(init_kappa_);
+        scorer.score_moves(seq, score);
+        scorer.set_kappa(k);
+    } else if (tqmc) {                       // 2F (kappa 0) and 2F - T (kappa 1), the unit counts from the sides
         std::vector<double> s1;
         scorer.set_kappa(0);
         scorer.scores(batch, score);
@@ -251,6 +282,83 @@ void ConsensusPartitioner::make(Subproblem& sp, bool allow_singleton, IScorer& s
     sp.part_r = best_r;
     sp.part_d = best_d;
     if (trace) trace->line("R " + part_bits(sp.part_r, sp.part_d));
+}
+
+// The candidates as one sequence of moves, from all units on side 0, visiting the consensus tree small to large: at
+// a node, the subtrees of its children other than the one with the most real units (the heavy child) are each
+// placed on side 1, scored and cleared, then the heavy child's, and the node's subtree is completed by adding the
+// others again. A real unit is thus moved twice per light edge above it, O(log n) times. A candidate's step holds
+// the net moves since the step before, and sets every dummy to the side with at least half its weight there (as
+// candidate() does), so each step is exactly that candidate's bipartition.
+void ConsensusPartitioner::moves_small_to_large(const std::vector<char>& is_cand, const std::vector<int>& real_index,
+                                                const std::vector<double>& dw, int R, int D, MoveSeq& seq,
+                                                std::vector<int>& step_of) const {
+    const int N = static_cast<int>(childs_.size());
+    // the real units in depth-first order, and each node's range of them
+    std::vector<int> lo(N, 0), hi(N, 0), heavy(N, -1), units;
+    {
+        std::vector<std::pair<int, size_t>> st{{root_, 0}};
+        lo[root_] = 0;
+        while (!st.empty()) {
+            auto& [v, k] = st.back();
+            if (k < childs_[v].size()) {
+                const int c = childs_[v][k++];
+                lo[c] = static_cast<int>(units.size());
+                st.emplace_back(c, 0);
+                continue;
+            }
+            if (childs_[v].empty() && real_index[taxon_[v]] >= 0) units.push_back(real_index[taxon_[v]]);
+            hi[v] = static_cast<int>(units.size());
+            st.pop_back();
+        }
+    }
+    for (int v = 0; v < N; ++v) {
+        int best = -1;
+        for (int c : childs_[v])
+            if (hi[c] - lo[c] > best) { best = hi[c] - lo[c]; heavy[v] = c; }
+    }
+    std::vector<char> want(R, 0), cur(R, 0), touched(R, 0), curd(D, 0);
+    std::vector<int> pending;
+    auto place = [&](int c, char side) {
+        for (int x = lo[c]; x < hi[c]; ++x) {
+            const int i = units[x];
+            want[i] = side;
+            if (!touched[i]) { touched[i] = 1; pending.push_back(i); }
+        }
+    };
+    auto emit = [&](int c) {
+        for (int i : pending) {
+            touched[i] = 0;
+            if (want[i] != cur[i]) { cur[i] = want[i]; seq.units.push_back(i); }
+        }
+        pending.clear();
+        const double* dc = &dw[static_cast<size_t>(c) * D];
+        for (int j = 0; j < D; ++j) {
+            const char s = dc[j] >= .5 ? 1 : 0;
+            if (s != curd[j]) { curd[j] = s; seq.units.push_back(R + j); }
+        }
+        seq.off.push_back(static_cast<int>(seq.units.size()));
+        step_of[c] = seq.steps() - 1;
+    };
+    // frames (node, next child); child index nc: the heavy child is next; nc + 1: all children done
+    std::vector<std::pair<int, int>> st{{root_, 0}};
+    while (!st.empty()) {
+        const int v = st.back().first, i = st.back().second, nc = static_cast<int>(childs_[v].size());
+        if (i < nc) {
+            st.back().second = i + 1;
+            if (childs_[v][i] != heavy[v]) st.emplace_back(childs_[v][i], 0);
+            continue;
+        }
+        if (i == nc) {
+            st.back().second = nc + 1;
+            if (heavy[v] >= 0) { st.emplace_back(heavy[v], 0); continue; }
+        }
+        if (nc == 0) place(v, 1);               // a leaf (a real unit, or none)
+        for (int c : childs_[v]) if (c != heavy[v]) place(c, 1);
+        if (is_cand[v]) emit(v);
+        st.pop_back();
+        if (!st.empty() && heavy[st.back().first] != v) place(v, 0);   // a light child: clear it again
+    }
 }
 
 ConsensusPartitioner::Extension ConsensusPartitioner::extend(const SplitCounts& counts, double collapse, int groupings, int pool_max) {

@@ -168,6 +168,19 @@ genes.tre` adds them to this topology if needed.
   4.089% and 3.961% → 3.954%; sign tests p = 0.36 and 1.0); runs are 1.3–1.8× faster at 200 taxa and
   2.7× (unweighted) to 4.8× (hybrid) at 1000 taxa. Experimental and off by default (0): it changes the
   search, so some trees differ from the published algorithm's (Java replays ignore it).
+- **Initial bipartitions by moves (`--init-moves auto|on|off`).** Each subproblem scores every
+  candidate bipartition its consensus-tree edges give. Scoring them as a batch costs about one pass over
+  the gene trees per candidate, so this step grows with the square of the number of taxa; it was ~40% of
+  the unweighted single-copy run time at every size from 2,000 to 50,000 taxa. Unweighted wQFM-TREE can
+  instead visit the candidates as one sequence of taxon moves (small to large through the consensus
+  tree) and update the score after each move. A node's quartet count is a polynomial in its tree's side
+  totals, so a move recomputes only the nodes above the moved taxa. `auto` (the default) picks the
+  cheaper path per subproblem from a cost estimate. The scores agree with the batch's up to rounding
+  (at most 2e-11 of the largest score on 2,000 taxa), below the 1e-9 tolerance within which candidates
+  count as tied, so the bipartitions and trees are the same (checked on every subproblem of 2,000-taxon
+  runs). At 2,000 taxa and 1,000 gene trees on one thread, the step takes 17.9 s instead of 42.8 s on
+  true gene trees and 23.8 s instead of 62.1 s on estimated ones; the top-level subproblem's share drops
+  from 14.4 s to 2.6 s. Weighted and GDL mode still score a batch.
 - **`--resolve-polytomies`.** Resolves gene-tree polytomies arbitrarily before the search, replacing
   the upstream `runResolvingPolytomy.sh` step. It uses DendroPy's deterministic rule
   (`resolve_polytomies()` without a random generator): join a node's first two children under a new

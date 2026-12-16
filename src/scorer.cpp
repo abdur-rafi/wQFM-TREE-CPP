@@ -462,6 +462,16 @@ void Scorer::finish_setup() {
     tchunk.push_back(K);
     build_shared(tchunk);
     const int Dn = D_.nodes(), G = static_cast<int>(gtrees_.size());
+    par_off_.clear();                              // score_moves rebuilds them for this forest
+    {                                              // internal nodes above the real units' leaves, per real unit
+        std::vector<int> depth(N, 0);
+        long long sum = 0;
+        for (int v = N - 1; v >= 0; --v) {         // parents come after their children
+            depth[v] = C_.parent[v] < 0 ? 0 : depth[C_.parent[v]] + 1;
+            if (C_.leaf_real[v] >= 0) sum += depth[v];
+        }
+        depth_per_real_ = R_ > 0 ? static_cast<double>(sum) / R_ : 0.0;
+    }
 
     // per node, the dummies with weight below it: a cluster leaf's own, or the union of its children's
     // (summed in child order)
@@ -1386,6 +1396,261 @@ void Scorer::move_dummy(int c, int j, int from) {
     for (int g = g0; g < g1; ++g) {
         const double x = tx_[static_cast<size_t>(g) * d_ + j];
         if (from == 0) { ta_[g] -= x; tb_[g] += x; } else { ta_[g] += x; tb_[g] -= x; }
+    }
+}
+
+// ---------------------------------------------------------------- incremental scores (score_moves)
+
+namespace {
+// compensated (Neumaier) summation: a group's sums see many additions and removals of the same terms
+inline void kadd(double& s, double& c, double x) {
+    const double t = s + x;
+    c += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+    s = t;
+}
+}  // namespace
+
+double Scorer::move_cost() const {
+    if (forest_only_ || D_.nodes() == 0) return -1;
+    // a move recomputes the coefficients of the nodes above the unit's leaves (at most its depth summed over the
+    // trees; shared subtrees merge some of them), each about kMoveNode times the work of a node in a pass
+    // (fitted on 2,000-taxon true and estimated gene trees: near the per-subproblem best choice for 2-8)
+    constexpr double kMoveNode = 2.0;
+    return kMoveNode * depth_per_real_ / D_.nodes();
+}
+
+// Node v's f as a polynomial in its group's totals (score_moves): f = k0 + k1 A + k2 B + k3 B^2 + k4 Q with
+// Q = RB + sqXB. The totals enter only through the top branch: at = A - a_v, bt = B - b_v, and its B-side
+// singles rho + squares = Q - rb_v - (the B-side squares of the dummies listed at v); f is linear in at and in
+// Q and quadratic in bt. Binary nodes (as tree_pass_dummies, with sB[2] = Q - rb_v + L):
+//   f = PA0 PB2 + (a1 at - sA1) PB0 + (at a0 - sA2) PB1,  PB2 = (bt^2 - (Q - rb_v + L)) / 2.
+// Polytomies: exact differences of the node kernel (Agg0, or poly_node) at A, B, Q in {0, +-1}, which depend
+// only on the node, so recomputing k at an unchanged node gives the same bits. A root has an empty top branch.
+void Scorer::node_coef(int v, int g, const int8_t* pd, double k[5], Scratch& S) {
+    const int cb = D_.child_off[v], nc = D_.child_off[v + 1] - cb;
+    const bool root = D_.root[v];
+    const double* X = d_ > 0 ? &tx_[static_cast<size_t>(g) * d_] : nullptr;
+    if (nc == 2) {
+        if (root) {                            // no pairs across an empty top branch: f = 0
+            for (int i = 0; i < 5; ++i) k[i] = 0;
+            return;
+        }
+        const int c0 = D_.children[cb], c1 = D_.children[cb + 1];
+        const double a0 = a_[c0], a1 = a_[c1], b0 = b_[c0], b1 = b_[c1];
+        double sA0 = 0, sA1 = 0, sA2 = 0, sB0 = rb_[c0], sB1 = rb_[c1], L = 0;
+        for (int e = xoff_[v]; e < xoff_[v + 1]; ++e) {
+            const int j = xj_[e];
+            const double x0 = xc0_[e], x1 = xc1_[e], x2 = X[j] - xw_[e];
+            if (pd[j] == 0) { sA0 += x0 * x1; sA1 += x1 * x2; sA2 += x2 * x0; }
+            else { sB0 += x0 * x0; sB1 += x1 * x1; L += x2 * x2 - X[j] * X[j]; }
+        }
+        const double PA0 = a0 * a1 - sA0, PB0 = (b0 * b0 - sB0) / 2, PB1 = (b1 * b1 - sB1) / 2;
+        const double kA = a1 * PB0 + a0 * PB1, h = PA0 / 2, bv = b_[v];
+        k[0] = h * (bv * bv + rb_[v] - L) - a_[v] * kA - sA1 * PB0 - sA2 * PB1;
+        k[1] = kA;
+        k[2] = -PA0 * bv;
+        k[3] = h;
+        k[4] = -h;
+        return;
+    }
+    const bool plain = present_[g].empty();
+    auto f = [&](double at, double bt, int rbt) {
+        if (plain) {                           // as tree_pass_plain: rho = b, Q = B
+            Agg0 h{};
+            for (int e = cb; e < cb + nc; ++e) agg0_add(h, a_[D_.children[e]], b_[D_.children[e]], 1);
+            agg0_add(h, at, bt, 1);
+            return agg0_f(h);
+        }
+        double G0 = 0, G1 = 0, coef[3];
+        return poly_node(v, 1.0, X, 0.0, at, bt, 0, rbt, false, G0, G1, coef, S, pd);
+    };
+    for (int i = 1; i < 5; ++i) k[i] = 0;
+    if (root) {
+        k[0] = f(0.0, 0.0, 0);
+        return;
+    }
+    const double av = a_[v], bv = b_[v];
+    const int rbv = rb_[v];
+    const double f0 = f(-av, -bv, -rbv);       // A = B = Q = 0
+    const double fp = f(-av, 1 - bv, -rbv), fm = f(-av, -1 - bv, -rbv);
+    k[0] = f0;
+    k[1] = f(1 - av, -bv, -rbv) - f0;
+    k[2] = (fp - fm) / 2;
+    k[3] = (fp + fm - 2 * f0) / 2;
+    if (!plain) k[4] = f(-av, -bv, 1 - rbv) - f0;
+}
+
+// group g's totals and the dummies' squares per side, as set_partition_chunk and tree_pass_dummies
+void Scorer::inc_totals(int g, const int8_t* pd) {
+    IncGroup& G = inc_[g];
+    double A = tra_[g], B = trb_[g], sqA = 0, sqXB = 0;
+    for (int j : present_[g]) {
+        const double x = tx_[static_cast<size_t>(g) * d_ + j];
+        if (pd[j] == 0) { A += x; sqA += x * x; } else { B += x; sqXB += x * x; }
+    }
+    ta_[g] = A; tb_[g] = B;
+    G.sqA = sqA; G.sqXB = sqXB;
+}
+
+double Scorer::inc_score(int g) const {
+    const IncGroup& G = inc_[g];
+    double c[5];
+    for (int i = 0; i < 5; ++i) c[i] = G.c[i] + G.comp[i];
+    const double A = ta_[g], B = tb_[g], RA = tra_[g], RB = trb_[g], Q = RB + G.sqXB;
+    const double F = c[0] + c[1] * A + c[2] * B + c[3] * B * B + c[4] * Q;
+    const double PA = (A * A - RA - G.sqA) / 2, PB = (B * B - RB - G.sqXB) / 2;
+    return 2 * F - kappa_ * gtrees_[g] * PA * PB;
+}
+
+// group g from scratch (leaves and totals set): every internal node's totals and coefficients
+void Scorer::inc_init(int g, const int8_t* pd, Scratch& S) {
+    IncGroup& G = inc_[g];
+    for (int i = 0; i < 5; ++i) G.c[i] = G.comp[i] = 0;
+    double k[5];
+    for (int q = inner_off_[g]; q < inner_off_[g + 1]; ++q) {
+        const int v = inner_[q];
+        double sa = 0, sb = 0;
+        int sra = 0, srb = 0;
+        for (int e = D_.child_off[v]; e < D_.child_off[v + 1]; ++e) {
+            const int c = D_.children[e];
+            sa += a_[c]; sb += b_[c]; sra += ra_[c]; srb += rb_[c];
+        }
+        a_[v] = sa; b_[v] = sb; ra_[v] = sra; rb_[v] = srb;
+        node_coef(v, g, pd, k, S);
+        for (int i = 0; i < 5; ++i) kadd(G.c[i], G.comp[i], D_.occ[v] * k[i]);
+    }
+    inc_totals(g, pd);
+    G.score = inc_score(g);
+}
+
+// Each chunk runs the whole sequence on its groups (as scores()). A step, per group: the ancestors U of the
+// moved units' leaves (real leaves, and the dummies' cluster leaves) in the shared subtrees; their
+// coefficients are removed with the old sides, the leaves set, U's totals recomputed from their children (in
+// increasing node order: children first) and the coefficients added again with the new sides.
+void Scorer::score_moves(const MoveSeq& seq, std::vector<double>& out) {
+    const int Q = seq.steps(), C = static_cast<int>(chunk_.size()) - 1, Dn = D_.nodes(), R = R_;
+    out.assign(Q, 0.0);
+    if (Q == 0) return;
+    if (par_off_.size() != static_cast<size_t>(Dn) + 1) {
+        par_off_.assign(Dn + 1, 0);
+        for (int c : D_.children) ++par_off_[c + 1];
+        for (int v = 0; v < Dn; ++v) par_off_[v + 1] += par_off_[v];
+        par_.resize(D_.children.size());
+        std::vector<int> fill(par_off_.begin(), par_off_.end() - 1);
+        for (int v = 0; v < Dn; ++v)
+            for (int e = D_.child_off[v]; e < D_.child_off[v + 1]; ++e) par_[fill[D_.children[e]]++] = v;
+        mark_.assign(Dn, 0);
+    }
+    inc_.assign(gtrees_.size(), IncGroup{});
+    batch_score_.assign(static_cast<size_t>(Q) * C, 0.0);
+    run_chunks([&](int c, int slot) {
+        Scratch& S = scratch_[slot];
+        const int g0 = chunk_[c], g1 = chunk_[c + 1];
+        std::vector<int8_t> pr(R, 0), pd(d_, 0), pd2(d_, 0);
+        set_partition_chunk(c, pr.data(), pd.data());
+        for (int g = g0; g < g1; ++g) inc_init(g, pd.data(), S);
+        int* mark = mark_.data();
+        std::fill(mark + group_off_[g0], mark + group_off_[g1], 0);
+        int stamp = 0;
+        std::vector<int> U;
+        double k[5];
+        for (int s = 0; s < Q; ++s) {
+            const int ub = seq.off[s], ue = seq.off[s + 1];
+            for (int e = ub; e < ue; ++e)
+                if (seq.units[e] >= R) pd2[seq.units[e] - R] = static_cast<int8_t>(1 - pd[seq.units[e] - R]);
+            for (int g = g0; g < g1; ++g) {
+                const int vb = group_off_[g], ve = group_off_[g + 1];
+                ++stamp;
+                U.clear();
+                auto above = [&](int v) {
+                    for (int e = par_off_[v]; e < par_off_[v + 1]; ++e)
+                        if (mark[par_[e]] != stamp) { mark[par_[e]] = stamp; U.push_back(par_[e]); }
+                };
+                auto dleaves = [&](int j) {     // dummy j's cluster leaves in group g
+                    const int* nb = dleaf_.data() + dlo_[j];
+                    const int* ne = dleaf_.data() + dlo_[j + 1];
+                    const int* lb = std::lower_bound(nb, ne, vb);
+                    return std::make_pair(lb, std::lower_bound(lb, ne, ve));
+                };
+                bool hit = false;
+                for (int e = ub; e < ue; ++e) {
+                    const int u = seq.units[e];
+                    if (u < R) {
+                        const int v = grl_[static_cast<size_t>(g) * R + u];
+                        if (v >= 0) { hit = true; above(v); }
+                    } else {
+                        const auto [lb, le] = dleaves(u - R);
+                        for (const int* it = lb; it < le; ++it) { hit = true; above(*it); }
+                    }
+                }
+                if (!hit) continue;
+                for (size_t q = 0; q < U.size(); ++q) above(U[q]);
+                std::sort(U.begin(), U.end());
+                double d[5] = {0, 0, 0, 0, 0};
+                for (int u : U) {
+                    node_coef(u, g, pd.data(), k, S);
+                    const double w = D_.occ[u];
+                    for (int i = 0; i < 5; ++i) d[i] -= w * k[i];
+                }
+                for (int e = ub; e < ue; ++e) {
+                    const int u = seq.units[e];
+                    if (u < R) {
+                        const int v = grl_[static_cast<size_t>(g) * R + u];
+                        if (v < 0) continue;
+                        const int p = 1 - pr[u];
+                        a_[v] = p == 0; b_[v] = p == 1;
+                        ra_[v] = p == 0; rb_[v] = p == 1;
+                        tra_[g] += p == 0 ? 1 : -1;
+                        trb_[g] += p == 1 ? 1 : -1;
+                    } else {
+                        const int j = u - R;
+                        const auto [lb, le] = dleaves(j);
+                        for (const int* it = lb; it < le; ++it) {
+                            a_[*it] = pd2[j] == 0 ? D_.leaf_w[*it] : 0.0;
+                            b_[*it] = pd2[j] == 1 ? D_.leaf_w[*it] : 0.0;
+                        }
+                    }
+                }
+                for (int u : U) {
+                    double sa = 0, sb = 0;
+                    int sra = 0, srb = 0;
+                    for (int e = D_.child_off[u]; e < D_.child_off[u + 1]; ++e) {
+                        const int ch = D_.children[e];
+                        sa += a_[ch]; sb += b_[ch]; sra += ra_[ch]; srb += rb_[ch];
+                    }
+                    a_[u] = sa; b_[u] = sb; ra_[u] = sra; rb_[u] = srb;
+                }
+                for (int u : U) {
+                    node_coef(u, g, pd2.data(), k, S);
+                    const double w = D_.occ[u];
+                    for (int i = 0; i < 5; ++i) d[i] += w * k[i];
+                }
+                IncGroup& G = inc_[g];
+                for (int i = 0; i < 5; ++i) kadd(G.c[i], G.comp[i], d[i]);
+                inc_totals(g, pd2.data());
+                G.score = inc_score(g);
+            }
+            for (int e = ub; e < ue; ++e) {
+                const int u = seq.units[e];
+                if (u < R) pr[u] = static_cast<int8_t>(1 - pr[u]);
+                else pd[u - R] = pd2[u - R];
+            }
+            double sum = 0;
+            for (int g = g0; g < g1; ++g) sum += inc_[g].score;
+            batch_score_[static_cast<size_t>(s) * C + c] = sum;
+        }
+    });
+    moves_.clear();
+    part_r_.assign(R, 0);
+    part_d_.assign(d_, 0);
+    for (int u : seq.units) {
+        if (u < R) part_r_[u] = static_cast<int8_t>(1 - part_r_[u]);
+        else part_d_[u - R] = static_cast<int8_t>(1 - part_d_[u - R]);
+    }
+    for (int s = 0; s < Q; ++s) {               // chunk order, as in score()
+        double x = 0;
+        for (int c = 0; c < C; ++c) x += batch_score_[static_cast<size_t>(s) * C + c];
+        out[s] = x;
     }
 }
 

@@ -121,6 +121,13 @@ struct ScoreBatch {
     int size() const { return static_cast<int>(reset.size()); }
 };
 
+// A sequence of bipartitions, each reached from the one before by moving units, the first from all units on
+// side 0: step s moves units[off[s] .. off[s+1]) to the other side (real unit i as i, dummy j as reals() + j).
+struct MoveSeq {
+    std::vector<int> off{0}, units;
+    int steps() const { return static_cast<int>(off.size()) - 1; }
+};
+
 // What the search needs from a scorer (Scorer: the published objective; WScorer: weighted quartets).
 class IScorer {
 public:
@@ -148,6 +155,11 @@ public:
     virtual const int8_t* part_d_data() const = 0;
     virtual int reals() const = 0;
     virtual int dummies() const = 0;
+    // Scoring a MoveSeq at about the cost of its moves instead of one pass over the trees per step:
+    // move_cost() estimates the cost of moving one real unit, in passes (< 0: score_moves unsupported).
+    // score_moves gives the score of every step and leaves the scorer holding the last bipartition.
+    virtual double move_cost() const { return -1; }
+    virtual void score_moves(const MoveSeq&, std::vector<double>&) { throw std::logic_error("score_moves: not supported"); }
 };
 
 // Score of a bipartition and the gain of moving each unit to the other side, computed directly from
@@ -190,6 +202,15 @@ public:
     // of the moved taxa, then score(), for each in turn, and the scorer then holds the last one. One
     // parallel pass: each chunk of trees runs through the whole sequence while it is in cache.
     void scores(const Batch& batch, std::vector<double>& out);
+
+    // Incremental scores (IScorer::score_moves). Each node's f depends on its group's totals only through
+    // its top branch, and is a polynomial in them: f = k0 + k1 A + k2 B + k3 B^2 + k4 Q, with A and B the
+    // weights on the two sides and Q = RB + the B-side squares of the dummies' totals (node_coef). A group
+    // keeps the sums of k over its nodes (times occurrences); a step recomputes k only at the moved units'
+    // leaves' ancestors in the shared subtrees, and the score follows from the totals. The values agree with
+    // score() to rounding.
+    double move_cost() const;
+    void score_moves(const MoveSeq& seq, std::vector<double>& out);
 
     // move a unit to the other side; the totals follow in the next score() or gains(), chunk by chunk
     void swap_real(int i);
@@ -251,6 +272,13 @@ private:
     void apply_moves(int c);
     void move_real(int c, int i, int from);    // the leaves and totals of chunk c's groups
     void move_dummy(int c, int j, int from);
+    // score_moves: node v's polynomial coefficients (see score_moves) with the dummies' sides pd; group g's
+    // coefficient sums, B-side and A-side squares of the dummies' totals, and score
+    void node_coef(int v, int g, const int8_t* pd, double k[5], Scratch& S);
+    struct IncGroup { double c[5], comp[5], sqA, sqXB, score; };
+    void inc_init(int g, const int8_t* pd, Scratch& S);
+    void inc_totals(int g, const int8_t* pd);
+    double inc_score(int g) const;
 
     const Forest& F_;
     bool compress_;
@@ -295,6 +323,11 @@ private:
     std::vector<int> chunk_;
     std::vector<double> chunk_score_, chunk_gain_, batch_score_;
     std::vector<Scratch> scratch_;
+    // score_moves: parents of each node of D_ (built on first use), a per-node stamp, the groups' sums;
+    // per real unit, the number of internal nodes above its leaves in the trees (for move_cost)
+    std::vector<int> par_off_, par_, mark_;
+    std::vector<IncGroup> inc_;
+    double depth_per_real_ = 0;
     // compression scratch
     std::vector<int> lab_down_, lab_up_, cid_, stamp_, slot_, suffix_, touched_, ni_;
     std::vector<std::pair<int, double>> clusters_;

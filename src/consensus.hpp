@@ -26,6 +26,9 @@ public:
     void set_objective(double kappa, double power) { kappa_ = kappa; power_ = power; }
     // score the candidates with this kappa instead of the scorer's (linear objectives; < 0: off)
     void set_init_kappa(double kappa) { init_kappa_ = kappa; }
+    // score the candidates through one sequence of moves (IScorer::score_moves, where the scorer has it): -1 never,
+    // 0 when its cost estimate is below a batch's (default), 1 always. Same values up to rounding.
+    void set_moves(int mode) { moves_ = mode; }
     // compare the candidates by tqmc_objective (units.hpp) with k gene trees (alpha < 0: the ratio); always false:
     // only in make() calls that pass an alpha
     void set_tqmc(double alpha, double k, double dscale, bool always = true) {
@@ -62,6 +65,9 @@ public:
 
 private:
     void balance_root();
+    // make(): the candidate nodes (is_cand) as one MoveSeq; step_of: each candidate's step
+    void moves_small_to_large(const std::vector<char>& is_cand, const std::vector<int>& real_index,
+                              const std::vector<double>& dw, int R, int D, MoveSeq& seq, std::vector<int>& step_of) const;
     std::vector<std::vector<char>> alts_;   // extend(): the alternatives' taxa (one side), the most frequent first
 
     std::vector<std::vector<int>> childs_;
@@ -69,6 +75,7 @@ private:
     int root_ = -1;
     int n_ = 0;
     double kappa_ = 1, power_ = 0, init_kappa_ = -1;
+    int moves_ = 0;
     bool tqmc_ = false;
     double tqmc_alpha_ = -1, tqmc_k_ = 0, tqmc_dscale_ = 1;
 };

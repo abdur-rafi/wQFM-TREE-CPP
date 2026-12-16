@@ -3,7 +3,8 @@
 // Score(A,B,G) = sum_g sum_q w(q) * (+1 satisfied, -1 violated, 0 unresolved), over quartets with two
 // taxa on each side and no two taxa under the same dummy (paper Section 2.5). Random gene trees
 // (polytomies, missing taxa, rooted and unrooted) and random subproblems with nested dummy taxa;
-// checks the score, every real and dummy gain, and the state after incremental swaps, for both the
+// checks the score, every real and dummy gain, the state after incremental swaps, and scores along a
+// sequence of moves (Scorer::score_moves), for both the
 // compressed and the plain subproblem forest. Also checks resolve_polytomies (binary trees on the same
 // taxa that keep every resolved quartet) and quartet_support (exact counts, vs enumeration).
 //
@@ -281,6 +282,8 @@ void check_attributes() {
     Taxa t4;
     for (const char* l : {"a", "b", "c", "d"}) t4.add(l);
     const Forest G = make_forest({parse_newick("((a:1,b:2)0.5:3,(c:4,d:5)0.25:6);")}, t4);
+    const double kappa = g_kappa;   // the expected values below are for the plain objective
+    g_kappa = 1;
     const Brute bs(G, 1), bl(G, 2), bh(G, 3);
     const std::vector<double> ones(4, 1.0);
     const std::vector<int> none(4, -1);
@@ -288,6 +291,7 @@ void check_attributes() {
     ok = eq(bs.score(sat, ones, none), 0.5) && eq(bl.score(sat, ones, none), std::exp(-12.0))
         && eq(bh.score(sat, ones, none), 0.5 * std::exp(-12.0)) && eq(bs.score(viol, ones, none), -0.5);
     if (!ok) { std::printf("ATTRIBUTES: brute-force weights are wrong\n"); std::exit(1); }
+    g_kappa = kappa;
 }
 
 }  // namespace
@@ -303,7 +307,7 @@ int main(int argc, char** argv) {
     rng.seed(seed);
     double worst_score = 0, worst_gain = 0;
     long nodes_compressed = 0, nodes_plain = 0, resolve_bad = 0, resolve_quartets = 0, weight_bad = 0, weight_checks = 0;
-    int checks = 0, child_checks = 0;
+    int checks = 0, child_checks = 0, move_checks = 0;
 
     for (int trial = 0; trial < trials; ++trial) {
         const int n = 6 + rnd(g_dummy_taxa > 3 ? 14 : 10), k = 1 + rnd(6);
@@ -485,6 +489,35 @@ int main(int argc, char** argv) {
                 std::printf("BATCH trial %d (compress %d): state after the batch differs\n", trial, compress);
                 worst_gain = std::max(worst_gain, 1.0);
             }
+            // incremental scores along a random sequence of real and dummy moves (Scorer::score_moves), from
+            // all units on side 0: against brute force; afterwards the scorer holds the last bipartition
+            if (sc.move_cost() >= 0) {
+                const int R = static_cast<int>(sp.reals.size()), D = static_cast<int>(sp.dummies.size());
+                MoveSeq ms;
+                std::vector<int8_t> mr(R, 0), md(D, 0);
+                std::vector<double> want;
+                for (int q = 0; q < 10; ++q) {
+                    for (int u = 0; u < R + D; ++u)
+                        if (rnd(q == 0 ? 2 : 4) == 0) { ms.units.push_back(u); (u < R ? mr[u] : md[u - R]) ^= 1; }
+                    ms.off.push_back(static_cast<int>(ms.units.size()));
+                    want.push_back(brute.score(sides(mr, md), weight, dummy_of));
+                }
+                std::vector<double> got;
+                sc.score_moves(ms, got);
+                for (int q = 0; q < ms.steps(); ++q) {
+                    const double e = rel(got[q], want[q]);
+                    worst_score = std::max(worst_score, e);
+                    if (e > 1e-9) std::printf("MOVES trial %d step %d (compress %d): %.12g vs brute %.12g\n", trial, q, compress, got[q], want[q]);
+                }
+                bool held = rel(sc.score(), want.back()) <= 1e-9;
+                for (int i = 0; i < R; ++i) held = held && sc.part_real(i) == mr[i];
+                for (int j = 0; j < D; ++j) held = held && sc.part_dummy(j) == md[j];
+                if (!held) {
+                    std::printf("MOVES trial %d (compress %d): state after the sequence differs\n", trial, compress);
+                    worst_score = std::max(worst_score, 1.0);
+                }
+                ++move_checks;
+            }
         }
         // child subproblems built from the parent's forest, as in the divide step (Scorer::setup_child)
         {
@@ -545,6 +578,7 @@ int main(int argc, char** argv) {
     }
     std::printf("brute_check seed=%llu subproblems=%d (+%d derived children)  max rel err: score %.2e, gains %.2e  (forest nodes: compressed %ld, plain %ld)\n",
                 static_cast<unsigned long long>(seed), checks, child_checks, worst_score, worst_gain, nodes_compressed, nodes_plain);
+    std::printf("move sequences (score_moves): %d checked\n", move_checks);
     std::printf("resolve_polytomies: %ld quartets checked, %ld failures\n", resolve_quartets, resolve_bad);
     if (g_weight) std::printf("weighted reference (mode %d): %ld forests checked, %ld failures\n", g_weight, weight_checks, weight_bad);
 

@@ -3,10 +3,12 @@
 #  1. BruteCheck:    Java score and gains (real + dummy taxa, after swaps) vs explicit quartet enumeration
 #  2. CompressCheck: collapsing single-dummy subtrees preserves the score exactly; Phase0Stats counts are right
 #  3. compare.sh:    C++ prototype vs Java on random incomplete gene trees with polytomies (bit-identical)
-#  4. brute_check:   C++ scorer (score, real and dummy gains, swaps) vs explicit quartet enumeration;
+#  4. brute_check:   C++ scorer (score, real and dummy gains, swaps, scores along a sequence of moves) vs explicit
+#                    quartet enumeration;
 #                    also the weighted scorer (support and hybrid weights, a missing support as 0, 1 or 0.3)
 #  5. validate.sh:   full search, C++ replay of a Java trace: same tree, every score and gain within 1e-9
-#  6. threads:       byte-identical output with 1 and 4 threads
+#  6. threads:       byte-identical output with 1 and 4 threads, and with the initial-bipartition candidates scored
+#                    through moves or as a batch (--init-moves on / off)
 #  7. consensus:     built-in greedy consensus equals PAUP's on the repo's 11-taxon example
 # GDL mode (wQFM-GDL-T; needs the wQFM-GDL repository, WQFM_GDL_DIR, default ../../wQFM-GDL):
 #  8. gdl_brute_check: GDL scorer (score, gains, swaps, batches; = Scorer on complete single-copy trees) vs explicit
@@ -65,6 +67,10 @@ echo "== threads: identical tree with 1 and 4 threads"
 "$B/wqfm-tree" -i "$B/tmp/search.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/t1.tre" -t 1 2> /dev/null
 "$B/wqfm-tree" -i "$B/tmp/search.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/t4.tre" -t 4 2> /dev/null
 cmp "$B/tmp/t1.tre" "$B/tmp/t4.tre" && echo "identical"
+echo "== initial bipartitions: identical tree with the candidates scored through moves and as a batch"
+"$B/wqfm-tree" -i "$B/tmp/search.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/m_on.tre" --init-moves on 2> /dev/null
+"$B/wqfm-tree" -i "$B/tmp/search.tre" -c "$B/tmp/search.sp.tre" -o "$B/tmp/m_off.tre" --init-moves off 2> /dev/null
+cmp "$B/tmp/m_on.tre" "$B/tmp/m_off.tre" && echo "identical"
 echo "== built-in greedy consensus vs PAUP (11-taxon example in ../input)"
 "$B/wqfm-tree" -i "$HERE/../input/gtree_11tax_est_5genes_R1.tre-cleaned" -o "$B/tmp/c11.tre" --write-consensus "$B/tmp/c11.cons" 2> /dev/null
 python3 -I "$HERE/tools/compare/rf.py" "$HERE/../input/gtree_11tax_est_5genes_R1.tre-cleaned-cons.greedy.tree" "$B/tmp/c11.cons"
