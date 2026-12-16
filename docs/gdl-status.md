@@ -53,14 +53,28 @@ All numbers are from a MacBook M3. FastTree was running on all cores in the back
 
 On the SIM500 replicate the C++ tree has RF 9.6% to the true species tree. The stored Java trees for that replicate, which come from earlier normalisation variants, have 9.2% and 9.8%, and ASTRAL-Pro3 has 11.2%. The top-level subproblem alone took about 340 s there: 1,503 FM moves, each a sweep over 1.73 M tripartitions.
 
-Where the time goes (1,000 genes, one thread, after the optimizations below): about two thirds is the per-tripartition sweep that every FM step and every starting-bipartition candidate needs, one sixth is setting up subproblems, and the rest is the serial sums over the species-set DAG.
+These C++ times predate the pruning of tripartitions that cannot score (first item below). With it, on an idle machine: SIM200 1,000 genes 1.9 s and SIM500 79 s (4 threads), same trees.
+
+Where the time goes now (500 species, 1,000 true families, one thread, 37 s): FM passes 70%, starting bipartitions 20%, subproblem setup 5%. Every FM move and every starting-bipartition candidate is a sweep over the subproblem's kept tripartitions. So, as in TREE mode, the largest subproblems dominate: the top one alone takes about half of the run.
 
 Optimizations so far:
 
-- **Child subproblems start from their parent's active tripartitions.** A child's units are coarser than its parent's, so a tripartition that has fewer than four distinct units stays that way.
+- **Only tripartitions that can score are kept, and child subproblems start from their parent's.** A tripartition is kept if four distinct units fit one of its SQ class types: two units in each child part, or two in one child part, one in the other and one on the parent side. A real taxon lies in one part; a dummy can lie in several, so the test is Hall's condition over the three parts. A child's units are unions of its parent's, so a dropped tripartition can never score again.
+  - The earlier rule kept every tripartition with four distinct units in its three parts together. Deep subproblems are mostly dummies, and there most such tripartitions hold no class: on 500 species (1,000 true families, 3 extra copies) 84–97% of those kept in subproblems below 250 units, and 46% at the top. The 444 subproblems of 4–15 units took 46% of the run.
+  - Dropping them gives the same trees; the measured speed-ups are in the table after this list.
 - **The locus-aware weights come from per-component sparse counts per nesting dummy**, summed up the DAG, instead of walking every species of every tripartition. This cut setup by 5×.
 - **Real units are counted, and gains pushed down, only on the components that hold real units** below active tripartitions.
 - **Gains use closed forms**: a moved unit changes only a few of the pair weights F, W and L (as Java's `transferRealTaxon` and `transferDummyTaxon` do). This cut FM time by about 25%.
+
+Pruning the tripartitions that cannot score, before and after. Same trees, FM passes and moves in every row; also the same trees on all 199 SIM200 weighted-test replicates, with `--no-compress`, and with 1 and 4 threads. MacBook M3, otherwise idle:
+
+| Data | Threads | Before | After |
+|---|---|---|---|
+| SIM200, 1 extra copy, ILS 25%, replicate 01, 1,000 genes | 4 | 8.3 s, 1.26 GB | 1.9 s, 0.23 GB |
+| 1KP, 9,237 trees, 83 species | 4 | 11.3 s, 1.77 GB | 4.4 s, 0.80 GB |
+| SIM500, 3 extra copies, loss/dup 0.1, replicate 01 | 4 | 221 s, 3.0 GB | 79 s, 1.3 GB |
+| 500 species, 1,000 true families (3 extra copies, loss/dup 1, ILS 25%) | 1 | 204 s, 0.98 GB | 37 s, 0.54 GB |
+| 1,000 species, 1,000 estimated families (same rates, 100 bp) | 1 | 909 s, 1.93 GB | 137 s, 1.18 GB |
 
 Merging tripartitions that the score cannot tell apart would gain little. In the first 60 SIM200 subproblems only 9% of them are mergeable, even after identifying components by their real units, because the locus-aware dummy weights differ.
 

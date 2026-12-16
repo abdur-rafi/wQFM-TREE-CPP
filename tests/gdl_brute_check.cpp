@@ -9,8 +9,9 @@
 // 1 / (nested coefficient over the species present at u) for a taxon under a dummy, where the species present at
 // u are those below u and in the sibling subtrees of the speciation nodes on the path from u to the root
 // (Java DummyTaxon.calcDivCoeffsWithAbsentTaxa). It then checks the score (kappa 1 and 0), every real and dummy
-// gain (by moving the unit and recomputing), batch scores and swaps; and on complete single-copy trees that
-// GdlScorer equals Scorer (the wQFM-TREE objective).
+// gain (by moving the unit and recomputing), batch scores and swaps; the two children of the bipartition, set up
+// from the parent's active anchors, the same way (and with the same active anchors as from all anchors); and on
+// complete single-copy trees that GdlScorer equals Scorer (the wQFM-TREE objective).
 //
 // Finally, branch supports and lengths must survive Newick output, parsing, polytomy resolution and DISCO
 // rerooting: every branch of the unrooted tree keeps its support and length. Exit status 0 iff all agree to 1e-9
@@ -419,6 +420,52 @@ int main(int argc, char** argv) {
             const SatVio m = brute(trees, spec, n, u, pool, parts[q]);
             ++checks;
             if (!close(out[q], m.sat - m.vio, sc.scale())) fail("batch " + std::to_string(q), out[q], m.sat - m.vio);
+        }
+        // the two children of the bipartition `side`, as Search divides: set up from this scorer's active anchors
+        // (setup_child) they must keep the same anchors as a set-up from all anchors (an anchor dropped here has no
+        // class in the child either), and score and gain as the reference
+        std::vector<int> rts[2], dts[2];
+        for (int i = 0; i < R; ++i) rts[side[i]].push_back(u.sp.reals[i]);
+        for (int j = 0; j < D; ++j) dts[side[R + j]].push_back(u.sp.dummies[j]);
+        const bool split = (!rts[0].empty() || !dts[0].empty()) && (!rts[1].empty() || !dts[1].empty());
+        for (int s = 0; s < 2 && split; ++s) {
+            Units cu;
+            cu.sp.reals = rts[s];
+            cu.sp.dummies = dts[s];
+            cu.sp.dummies.push_back(pool.add(rts[1 - s], dts[1 - s]));
+            const int cR = static_cast<int>(cu.sp.reals.size()), cD = static_cast<int>(cu.sp.dummies.size());
+            if (cR + cD < 4) continue;
+            cu.unit_of.assign(n, -1);
+            for (int i = 0; i < cR; ++i) cu.unit_of[cu.sp.reals[i]] = i;
+            for (int j = 0; j < cD; ++j)
+                for (int y : pool[cu.sp.dummies[j]].flat) cu.unit_of[y] = cR + j;
+            GdlScorer ch(data), all(data);
+            if (trial % 2) ch.set_pool(&tp);
+            ch.setup_child(cu.sp, sc, s);
+            all.setup(cu.sp, pool);
+            ++checks;
+            if (ch.active_anchors() != all.active_anchors())
+                fail("child " + std::to_string(s) + " active anchors", ch.active_anchors(), all.active_anchors());
+            std::vector<int> cside(cR + cD);
+            for (int& y : cside) y = uni(0, 1);
+            ch.set_partition(std::vector<int8_t>(cside.begin(), cside.begin() + cR), std::vector<int8_t>(cside.begin() + cR, cside.end()));
+            const SatVio cb = brute(trees, spec, n, cu, pool, cside);
+            std::vector<double> cgr, cgd;
+            const double cs1 = ch.gains(cgr, cgd);
+            ++checks;
+            if (!close(cs1, cb.sat - cb.vio, ch.scale())) fail("child " + std::to_string(s) + " score", cs1, cb.sat - cb.vio);
+            ch.set_kappa(0);
+            ++checks;
+            if (!close(ch.score(), 2 * cb.sat, ch.scale())) fail("child " + std::to_string(s) + " kappa 0", ch.score(), 2 * cb.sat);
+            ch.set_kappa(1);
+            for (int y = 0; y < cR + cD; ++y) {
+                std::vector<int> c2 = cside;
+                c2[y] ^= 1;
+                const SatVio m = brute(trees, spec, n, cu, pool, c2);
+                const double want = (m.sat - m.vio) - (cb.sat - cb.vio), got = y < cR ? cgr[y] : cgd[y - cR];
+                ++checks;
+                if (!close(got, want, ch.scale())) fail("child " + std::to_string(s) + " gain " + std::to_string(y), got, want);
+            }
         }
         if (single) {
             // the same trees as an unrooted single-copy forest: the wQFM-TREE objective must agree

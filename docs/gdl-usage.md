@@ -195,13 +195,13 @@ All runs below were on an Apple M3 laptop.
 
 | Data | Weighting | Threads | Time | Memory |
 |---|---|---|---|---|
-| fungi16: 7,180 trees, 16 species | none | 4 | 0.1 s | |
-| SIM200, 1,000 gene-family trees | none | 4 | 40 s | 0.9 GB |
-| 1KP: 9,237 trees, 83 species, up to 6,030 leaves per tree | none | 4 | 25 s | 2.1 GB |
-| SIM500, 3 extra copies, 1,000 trees (2.0 M nodes) | none | 4 | 221 s | 3.4 GB |
+| fungi16: 7,180 trees, 16 species | none | 4 | 0.1 s | 0.05 GB |
+| SIM200, 1 extra copy, ILS 25%, 1,000 gene-family trees | none | 4 | 1.9 s | 0.2 GB |
+| 1KP: 9,237 trees, 83 species, up to 6,030 leaves per tree | none | 4 | 4.4 s | 0.8 GB |
+| SIM500, 3 extra copies, 1,000 trees (2.0 M nodes) | none | 4 | 79 s | 1.3 GB |
 | same SIM500 replicate | hybrid | 4 | 374 s | 3.7 GB |
 
-Time and memory grow with the total number of gene-tree nodes and the number of distinct speciation tripartitions, so duplication-rich data cost the most.
+Time and memory grow with the total number of gene-tree nodes and the number of distinct speciation tripartitions, so duplication-rich data cost the most. Unweighted runs skip the tripartitions that cannot score in a subproblem (see [gdl-status.md](gdl-status.md#performance)). On the inputs above this makes them 2.6-4.3x faster than before, with half the memory and the same trees. The weighted scorer does not skip them yet.
 
 ## Differences from the Java wQFM-GDL (`wQFM-GDL.sh -t`)
 

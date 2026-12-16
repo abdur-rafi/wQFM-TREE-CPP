@@ -268,6 +268,35 @@ struct CompScratch {
     void put(int c, int v) { stamp[c] = gen; idx[c] = v; }
 };
 
+// Whether an anchor has an SQ class of four distinct units: two units from each child part (type B), or two from one
+// child part, one from the other and one from the parent side (types 0, 1). r: the real units in c0, c1 and k (a real
+// taxon lies in one part: the three are disjoint species sets); cnt[m]: the top-level dummies present in exactly the
+// parts of bit mask m. Reals fill their own part's demand first, the dummies the rest, each in one part where it is
+// present (Hall's condition over the sets of parts). Without such a class the anchor adds nothing to any score or gain,
+// and it has none in any later subproblem either (a child's units are unions of its parent's units), so it is dropped
+// for good: deep subproblems are mostly dummies, and most anchors that hold four units there hold no class.
+bool can_score(const int r[3], const int cnt[8]) {
+    if ((r[0] >= 2 && r[1] >= 2) || (r[2] >= 1 && ((r[0] >= 2 && r[1] >= 1) || (r[0] >= 1 && r[1] >= 2)))) return true;
+    int supply[8] = {0};
+    for (int S = 1; S < 8; ++S)
+        for (int m = 1; m < 8; ++m)
+            if (m & S) supply[S] += cnt[m];
+    static constexpr int pattern[3][3] = {{2, 2, 0}, {2, 1, 1}, {1, 2, 1}};
+    for (const auto& want : pattern) {
+        int need[3];
+        for (int q = 0; q < 3; ++q) need[q] = std::max(0, want[q] - r[q]);
+        bool ok = true;
+        for (int S = 1; S < 8 && ok; ++S) {
+            int demand = 0;
+            for (int q = 0; q < 3; ++q)
+                if (S >> q & 1) demand += need[q];
+            ok = demand <= supply[S];
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const std::vector<int>* candidates) {
@@ -363,7 +392,8 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
         }
     }
 
-    // 3. which candidates hold a quartet of four distinct units, and the dummies' locus-aware weights there
+    // 3. which candidates have an SQ class of four distinct units (can_score), and the dummies' locus-aware weights
+    //    there
     const int chunks = std::max(1, std::min(64, A / 2048 + 1));
     std::vector<std::vector<int>> c_an(chunks), c_woff(chunks);
     std::vector<std::vector<Weights>> c_wts(chunks);
@@ -375,21 +405,23 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
         std::vector<Weights>& wts = c_wts[c];
         std::vector<double> cnt(static_cast<size_t>(NN) * 3, 0.0), wsum(static_cast<size_t>(std::max(Dm, 1)) * 3, 0.0);
         std::vector<int> direct(NN, 0), kidp(NN, 0), touched, marked, tops, st;
-        std::vector<char> present(NN, 0), topseen(std::max(Dm, 1), 0), wdone(NN, 0);
+        std::vector<char> present(NN, 0), topseen(std::max(Dm, 1), 0), wdone(NN, 0), tmask(std::max(Dm, 1), 0);
         std::vector<double> W(NN, 0.0);
         for (int i = lo; i < hi; ++i) {
             const int u = cand(i);
             const int parts[3] = {d_.a0[u], d_.a1[u], d_.ak[u]};
-            int reals_in = 0;
+            int reals_in = 0, rq[3] = {0, 0, 0};
             for (int q = 0; q < 3; ++q) {
                 if (parts[q] < 0) continue;
                 const int k = cs.at(parts[q]);
+                rq[q] = rtot[k];
                 reals_in += rtot[k];
                 for (int x = voff[k]; x < voff[k + 1]; ++x) {
                     const int v = vent[x].first;
                     if (direct[v] == 0) touched.push_back(v);
                     direct[v] += vent[x].second;
                     cnt[static_cast<size_t>(v) * 3 + q] += vent[x].second;
+                    tmask[nest_top[v]] |= static_cast<char>(1 << q);
                 }
             }
             // presence up the nesting forest; sz = present direct reals + present child dummies
@@ -404,7 +436,9 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
                 if (!topseen[t]) { topseen[t] = 1; tops.push_back(t); }
             }
             const int units = reals_in + static_cast<int>(tops.size());
-            if (units >= 4) {
+            int masks[8] = {0};
+            for (int t : tops) ++masks[static_cast<int>(tmask[t])];
+            if (units >= 4 && can_score(rq, masks)) {
                 // weight of a present direct real of v: 1 / (product of sz from its top dummy down to v)
                 auto weight = [&](int v) {
                     int x = v;
@@ -438,6 +472,7 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
             for (int x : marked) { present[x] = 0; kidp[x] = 0; wdone[x] = 0; }
             for (int t : tops) {
                 topseen[t] = 0;
+                tmask[t] = 0;
                 for (int q = 0; q < 3; ++q) wsum[static_cast<size_t>(t) * 3 + q] = 0;
             }
             touched.clear();

@@ -80,8 +80,8 @@ public:
 
 private:
     struct Weights { int j; double w[3]; };      // a dummy's locus-aware weight in c0, c1 and k of an anchor
-    // candidates: the anchors that may be active (a child subproblem's units are coarser than its parent's, so
-    // an anchor without four distinct units there has none here either); nullptr: all
+    // candidates: the anchors that may be active (a child subproblem's units are unions of its parent's, so an
+    // anchor without an SQ class of four distinct units there has none here either); nullptr: all
     void setup_from(const Subproblem& sp, const DummyPool& pool, const std::vector<int>* candidates);
     double sweep(bool want_gains, std::vector<double>* gr, std::vector<double>* gd);
 
@@ -91,7 +91,8 @@ private:
     double kappa_ = 1.0, scale_ = 1.0;
     std::vector<int> reals_;                     // taxon (species) ids of the real units
     std::vector<int8_t> pr_, pd_;
-    std::vector<int> an_;                        // active anchors (GdlData indices)
+    std::vector<int> an_;                        // active anchors: those with an SQ class of four distinct units
+                                                 // (GdlData indices, increasing; a child's candidates)
     std::vector<int> woff_;                      // their dummy weights: wts_[woff_[a] .. woff_[a+1])
     std::vector<Weights> wts_;
     // The components that hold real units and lie below an active anchor, renumbered 0..L-1 in increasing id
