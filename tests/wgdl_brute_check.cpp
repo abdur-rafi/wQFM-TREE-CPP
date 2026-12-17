@@ -11,7 +11,11 @@
 // species' locus-aware weights (as in gdl_brute_check), if its species are in four distinct units. Checked to 1e-9
 // (relative): the score (kappa 1 and 0), every real and dummy gain (by moving the unit and recomputing), batch
 // scores, a swap, the incremental scores of a move sequence (kappa 1 and 0.5); identical results with 1 and 3 threads; with supports 1 and lengths 0 (and with weighting off) the
-// unweighted GdlScorer; and on complete single-copy trees with every support present, WScorer.
+// unweighted GdlScorer; and on complete single-copy trees with every support present, WScorer. The two children of the
+// bipartition, set up from the parent's kept anchors (setup_child), keep the same anchors as a set-up from all anchors
+// and give bitwise the same score and gains, which equal the reference (kappa 1 and 0). The scorer takes a speciation
+// cluster's dummy weights from any of its kept anchors: every kept anchor of a cluster must have the same weights
+// (bitwise); the run counts the clusters whose top anchor is dropped while a lower one is kept.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -269,7 +273,7 @@ int main(int argc, char** argv) {
     const int trials = argc > 2 ? std::stoi(argv[2]) : 300;
     rng.seed(seed);
     ThreadPool tp(3);
-    int fails = 0, checks = 0;
+    int fails = 0, checks = 0, top_dropped = 0;
     auto fail = [&](int trial, const std::string& what, double got, double want) {
         if (fails < 15) std::printf("trial %d: %s: got %.12g, want %.12g\n", trial, what.c_str(), got, want);
         ++fails;
@@ -358,6 +362,78 @@ int main(int argc, char** argv) {
             const SatVio m = brute(trees, spec, n, u, pool, parts[qq], o);
             ++checks;
             if (!close(outv[qq], m.sat - m.vio, sc.scale())) fail(trial, "batch " + std::to_string(qq), outv[qq], m.sat - m.vio);
+        }
+        // the kept anchors of one speciation cluster have the same dummy weights; clusters with the top anchor dropped
+        // and a lower one kept
+        {
+            const GdlActivation act = gdl_activate(S.data, u.sp, pool, nullptr, nullptr);
+            std::vector<int> slot(S.data.anchors(), -1);
+            for (size_t a = 0; a < act.anchors.size(); ++a) slot[act.anchors[a]] = static_cast<int>(a);
+            const WGdlGeometry& G = S.geom;
+            std::vector<int> first(G.clusters(), -1);
+            for (int v = 0; v < G.nodes(); ++v) {
+                if (!G.spec[v] || slot[G.anchor[v]] < 0) continue;
+                const int C = G.cluster[v], a = slot[G.anchor[v]];
+                if (first[C] < 0) { first[C] = a; continue; }
+                const int b = first[C];
+                const bool same = act.woff[a + 1] - act.woff[a] == act.woff[b + 1] - act.woff[b] &&
+                                  std::equal(act.w.begin() + act.woff[a], act.w.begin() + act.woff[a + 1], act.w.begin() + act.woff[b]);
+                ++checks;
+                if (!same) fail(trial, "cluster " + std::to_string(C) + ": kept anchors with different dummy weights", a, b);
+            }
+            for (int C = 0; C < G.clusters(); ++C) top_dropped += first[C] >= 0 && slot[G.anchor[G.ctop[C]]] < 0;
+        }
+        // the two children of the bipartition `side`, as Search divides: set up from this scorer's kept anchors
+        // (setup_child) they must keep the same anchors as a set-up from all anchors (an anchor dropped here has no
+        // class in the child either), score and gain bitwise the same, and as the reference
+        {
+            std::vector<int> rts[2], dts[2];
+            for (int i = 0; i < R; ++i) rts[side[i]].push_back(u.sp.reals[i]);
+            for (int j = 0; j < D; ++j) dts[side[R + j]].push_back(u.sp.dummies[j]);
+            const bool split = (!rts[0].empty() || !dts[0].empty()) && (!rts[1].empty() || !dts[1].empty());
+            for (int s = 0; s < 2 && split; ++s) {
+                Units cu;
+                cu.sp.reals = rts[s];
+                cu.sp.dummies = dts[s];
+                cu.sp.dummies.push_back(pool.add(rts[1 - s], dts[1 - s]));
+                const int cR = static_cast<int>(cu.sp.reals.size()), cD = static_cast<int>(cu.sp.dummies.size());
+                if (cR + cD < 4) continue;
+                cu.unit_of.assign(n, -1);
+                for (int i = 0; i < cR; ++i) cu.unit_of[cu.sp.reals[i]] = i;
+                for (int j = 0; j < cD; ++j)
+                    for (int y : pool[cu.sp.dummies[j]].flat) cu.unit_of[y] = cR + j;
+                const std::string tag = "child " + std::to_string(s);
+                WGdlScorer ch(S.data, S.geom), all(S.data, S.geom);
+                if (trial % 2) ch.set_pool(&tp);
+                ch.setup_child(cu.sp, sc, s);
+                all.setup(cu.sp, pool);
+                ++checks;
+                if (ch.active_anchors() != all.active_anchors()) fail(trial, tag + " kept anchors", ch.active_anchors(), all.active_anchors());
+                std::vector<int> cside(cR + cD);
+                for (int& y : cside) y = uni(0, 1);
+                const std::vector<int8_t> cpr(cside.begin(), cside.begin() + cR), cpd(cside.begin() + cR, cside.end());
+                ch.set_partition(cpr, cpd);
+                all.set_partition(cpr, cpd);
+                const SatVio cb = brute(trees, spec, n, cu, pool, cside, o);
+                std::vector<double> cgr, cgd, agr, agd;
+                const double cs1 = ch.gains(cgr, cgd), as1 = all.gains(agr, agd);
+                ++checks;
+                if (!close(cs1, cb.sat - cb.vio, ch.scale())) fail(trial, tag + " score", cs1, cb.sat - cb.vio);
+                ++checks;
+                if (cs1 != as1 || cgr != agr || cgd != agd) fail(trial, tag + ": setup_child and setup differ", cs1, as1);
+                ch.set_kappa(0);
+                ++checks;
+                if (!close(ch.score(), 2 * cb.sat, ch.scale())) fail(trial, tag + " kappa 0", ch.score(), 2 * cb.sat);
+                ch.set_kappa(1);
+                for (int y = 0; y < cR + cD; ++y) {
+                    std::vector<int> c2 = cside;
+                    c2[y] ^= 1;
+                    const SatVio m = brute(trees, spec, n, cu, pool, c2, o);
+                    const double want = (m.sat - m.vio) - (cb.sat - cb.vio), got = y < cR ? cgr[y] : cgd[y - cR];
+                    ++checks;
+                    if (!close(got, want, ch.scale())) fail(trial, tag + " gain " + std::to_string(y), got, want);
+                }
+            }
         }
         // incremental scores of a move sequence from all units on side 0 (kappa 1 and 0.5), the state it leaves,
         // and the same bitwise with the other thread setting
@@ -471,6 +547,7 @@ int main(int argc, char** argv) {
             for (int y = 0; y < D; ++y) if (!close(qd[y], rd[y], ws.scale())) fail(trial, "vs WScorer dummy gain", qd[y], rd[y]);
         }
     }
-    std::printf("%d trials, %d checks, %d failures\n", trials, checks, fails);
+    std::printf("%d trials, %d checks, %d failures (%d clusters with the top anchor dropped and a lower one kept)\n",
+                trials, checks, fails, top_dropped);
     return fails ? 1 : 0;
 }

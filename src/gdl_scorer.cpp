@@ -334,6 +334,8 @@ struct CompScratch {
     void put(int c, int v) { stamp[c] = gen; idx[c] = v; }
 };
 
+}  // namespace
+
 // Whether an anchor has an SQ class of four distinct units: two units from each child part (type B), or two from one
 // child part, one from the other and one from the parent side (types 0, 1). r: the real units in c0, c1 and k (a real
 // taxon lies in one part: the three are disjoint species sets); cnt[m]: the top-level dummies present in exactly the
@@ -341,7 +343,7 @@ struct CompScratch {
 // present (Hall's condition over the sets of parts). Without such a class the anchor adds nothing to any score or gain,
 // and it has none in any later subproblem either (a child's units are unions of its parent's units), so it is dropped
 // for good: deep subproblems are mostly dummies, and most anchors that hold four units there hold no class.
-bool can_score(const int r[3], const int cnt[8]) {
+bool gdl_can_score(const int r[3], const int cnt[8]) {
     if ((r[0] >= 2 && r[1] >= 2) || (r[2] >= 1 && ((r[0] >= 2 && r[1] >= 1) || (r[0] >= 1 && r[1] >= 2)))) return true;
     int supply[8] = {0};
     for (int S = 1; S < 8; ++S)
@@ -362,8 +364,6 @@ bool can_score(const int r[3], const int cnt[8]) {
     }
     return false;
 }
-
-}  // namespace
 
 void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const std::vector<int>* candidates) {
     pool_ = &pool;
@@ -459,8 +459,8 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
         }
     }
 
-    // 3. which candidates have an SQ class of four distinct units (can_score), and the dummies' locus-aware weights
-    //    there
+    // 3. which candidates have an SQ class of four distinct units (gdl_can_score), and the dummies' locus-aware
+    //    weights there
     const int chunks = std::max(1, std::min(64, A / 2048 + 1));
     std::vector<std::vector<int>> c_an(chunks), c_woff(chunks);
     std::vector<std::vector<Weights>> c_wts(chunks);
@@ -505,7 +505,7 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
             const int units = reals_in + static_cast<int>(tops.size());
             int masks[8] = {0};
             for (int t : tops) ++masks[static_cast<int>(tmask[t])];
-            if (units >= 4 && can_score(rq, masks)) {
+            if (units >= 4 && gdl_can_score(rq, masks)) {
                 // weight of a present direct real of v: 1 / (product of sz from its top dummy down to v)
                 auto weight = [&](int v) {
                     int x = v;

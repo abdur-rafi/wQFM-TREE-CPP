@@ -22,7 +22,7 @@
 # 11. GDL threads:     byte-identical output with 1 and 4 threads, and with --init-moves on / off
 # 12. wgdl_brute_check: class-mean weighted GDL scorer (score, gains, swaps, batches, move sequences, 1 vs 3 threads) vs explicit
 #                      enumeration of every member gene quartet; = GdlScorer with supports 1 and lengths 0; = WScorer on
-#                      complete single-copy trees
+#                      complete single-copy trees; both children set up from the parent's kept anchors (setup_child)
 # 13. weighted GDL threads: byte-identical output with 1 and 4 threads, and with --init-moves on / off (S25, --weight hybrid)
 set -euo pipefail
 

@@ -68,6 +68,10 @@ struct GdlData {
 GdlData build_gdl_data(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec, int n,
                        std::vector<std::vector<int>>* node_anchor = nullptr, bool with_nodes = false);
 
+// Whether an anchor has an SQ class of four distinct units (gdl_scorer.cpp). r: the real units in its parts c0, c1 and
+// k; cnt[m]: the top-level dummies present in exactly the parts of bit mask m (bit 0: c0, 1: c1, 2: k).
+bool gdl_can_score(const int r[3], const int cnt[8]);
+
 class GdlScorer final : public IScorer {
 public:
     explicit GdlScorer(const GdlData& d);
