@@ -138,7 +138,7 @@ WGdlGeometry build_wgdl_geometry(const std::vector<FamilyTree>& trees, const std
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Active anchors and locus-aware weights (GdlScorer::setup_from, steps 1-3)
+// Kept anchors and locus-aware weights (GdlScorer::setup_from, steps 1-3)
 
 namespace {
 
@@ -254,20 +254,22 @@ GdlActivation gdl_activate(const GdlData& d, const Subproblem& sp, const DummyPo
     auto work = [&](int c, int) {
         const int lo = static_cast<int>(static_cast<long>(A) * c / chunks), hi = static_cast<int>(static_cast<long>(A) * (c + 1) / chunks);
         std::vector<int> direct(NN, 0), kidp(NN, 0), touched, marked, tops, st;
-        std::vector<char> present(NN, 0), topseen(std::max(Dm, 1), 0), wdone(NN, 0);
+        std::vector<char> present(NN, 0), topseen(std::max(Dm, 1), 0), wdone(NN, 0), tmask(std::max(Dm, 1), 0);
         std::vector<double> W(NN, 0.0);
         for (int i = lo; i < hi; ++i) {
             const int u = cand(i);
             const int parts[3] = {d.a0[u], d.a1[u], d.ak[u]};
-            int reals_in = 0;
+            int reals_in = 0, rq[3] = {0, 0, 0};
             for (int q = 0; q < 3; ++q) {
                 if (parts[q] < 0) continue;
                 const int k = cs.at(parts[q]);
+                rq[q] = rtot[k];
                 reals_in += rtot[k];
                 for (int x = voff[k]; x < voff[k + 1]; ++x) {
                     const int v = vent[x].first;
                     if (direct[v] == 0) touched.push_back(v);
                     direct[v] += vent[x].second;
+                    tmask[nest_top[v]] |= static_cast<char>(1 << q);
                 }
             }
             for (int v : touched)
@@ -281,7 +283,9 @@ GdlActivation gdl_activate(const GdlData& d, const Subproblem& sp, const DummyPo
                 if (!topseen[t]) { topseen[t] = 1; tops.push_back(t); }
             }
             const int units = reals_in + static_cast<int>(tops.size());
-            if (units >= 4) {
+            int masks[8] = {0};
+            for (int t : tops) ++masks[static_cast<int>(tmask[t])];
+            if (units >= 4 && gdl_can_score(rq, masks)) {
                 auto weight = [&](int v) {
                     int x = v;
                     st.clear();
@@ -302,7 +306,7 @@ GdlActivation gdl_activate(const GdlData& d, const Subproblem& sp, const DummyPo
             }
             for (int v : touched) direct[v] = 0;
             for (int x : marked) { present[x] = 0; kidp[x] = 0; wdone[x] = 0; }
-            for (int t : tops) topseen[t] = 0;
+            for (int t : tops) { topseen[t] = 0; tmask[t] = 0; }
             touched.clear();
             marked.clear();
             tops.clear();
@@ -310,7 +314,7 @@ GdlActivation gdl_activate(const GdlData& d, const Subproblem& sp, const DummyPo
     };
     if (tp && chunks > 1) tp->parallel_for(chunks, work);
     else for (int c = 0; c < chunks; ++c) work(c, 0);
-    out.woff.clear();                           // one start per active anchor, then the end
+    out.woff.clear();                           // one start per kept anchor, then the end
     for (int c = 0; c < chunks; ++c) {
         const int base = static_cast<int>(out.w.size());
         out.anchors.insert(out.anchors.end(), c_an[c].begin(), c_an[c].end());
@@ -543,7 +547,7 @@ void WGdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const s
         scale_ += d_.mult[an_[a]] * u * u * u * u / 24;
     }
     scale_ = std::max(scale_, 1.0);
-    // active speciation nodes, by tree
+    // the kept anchors' speciation nodes, by tree
     std::vector<int> nodes;
     for (int u : an_)
         for (int e = g_.anode_off[u]; e < g_.anode_off[u + 1]; ++e) nodes.push_back(g_.anode[e]);
@@ -664,6 +668,8 @@ void WGdlScorer::dummy_constants(int t, Scratch& S, std::vector<std::pair<int, d
         for (int u = anodes_[ai]; u >= 0 && !S.mark[u - off]; u = G.parent[u]) S.mark[u - off] = 1;
     std::vector<char> need(cl - cf, 0);
     for (int v = off; v < end; ++v) if (S.mark[v - off] && G.spec[v]) need[G.cluster[v] - cf] = 1;
+    std::vector<int> cslot(cl - cf, -1);
+    for (int ai = toff_[t]; ai < toff_[t + 1]; ++ai) cslot[G.cluster[anodes_[ai]] - cf] = aslot_[G.anchor[anodes_[ai]]];
     S.pbase.resize(cl - cf + 1);
     int total = 0;
     for (int C = cf; C < cl; ++C) { S.pbase[C - cf] = total; if (need[C - cf]) total += G.size[G.ctop[C]]; }
@@ -679,7 +685,7 @@ void WGdlScorer::dummy_constants(int t, Scratch& S, std::vector<std::pair<int, d
         if (!need[C - cf]) continue;
         const int top = G.ctop[C], f = G.first(top), pb = S.pbase[C - cf];
         const size_t lo = G.lam_off[C];
-        const int slot = aslot_[G.anchor[top]];
+        const int slot = cslot[C - cf];         // the cluster's dummy weights (see plan_tree)
         const bool act = slot >= 0;
         if (act) for (int e = woff_[slot]; e < woff_[slot + 1]; ++e) S.Wn[w_[e].first] = w_[e].second;
         for (int v = f; v <= top; ++v) {
@@ -832,6 +838,12 @@ void WGdlScorer::plan_tree(int t, Scratch& S, TreePlan& out) const {
     const int cf = G.cfirst[g], cl = G.cfirst[g + 1];
     std::vector<char> need(cl - cf, 0);
     for (int v = off; v < end; ++v) if (S.mark[v - off] && G.spec[v]) need[G.cluster[v] - cf] = 1;
+    // A cluster's dummy weights: every anchor of a cluster sees the same species (a node's parts are disjoint, and its
+    // child parts and parent side together are its parent's), so all have the same weights; they are taken from a
+    // scored anchor of the cluster. A cluster without one is only on a path to a scored anchor below it: its pass
+    // gives sibling parts' real single sums (KEnt), and its dummies count as having no weight (kind 3).
+    std::vector<int> cslot(cl - cf, -1);
+    for (int v : out.kept) cslot[G.cluster[v] - cf] = aslot_[G.anchor[v]];
     // the passes
     if (static_cast<int>(S.Wn.size()) < NN_) S.Wn.assign(NN_, 0.0);
     S.pidx.assign(nt, -1);
@@ -840,7 +852,7 @@ void WGdlScorer::plan_tree(int t, Scratch& S, TreePlan& out) const {
         if (!need[C - cf]) continue;
         const int top = G.ctop[C], f = G.first(top);
         const size_t lo = G.lam_off[C];
-        const int slot = aslot_[G.anchor[top]];
+        const int slot = cslot[C - cf];
         const bool act = slot >= 0;
         if (act) for (int e = woff_[slot]; e < woff_[slot + 1]; ++e) S.Wn[w_[e].first] = w_[e].second;
         S.ws.resize(G.size[top]);

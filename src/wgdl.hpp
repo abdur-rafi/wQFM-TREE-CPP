@@ -71,12 +71,14 @@ struct WGdlGeometry {
 WGdlGeometry build_wgdl_geometry(const std::vector<FamilyTree>& trees, const std::vector<std::vector<char>>& spec,
                                  const std::vector<std::vector<int>>& node_anchor, int n, const WGdlOptions& o);
 
-// A subproblem's active anchors (four distinct units present) and the locus-aware weights of the dummy taxa's species
-// there, as GdlScorer computes them.
+// A subproblem's kept anchors, those with an SQ class of four distinct units (gdl_can_score, as GdlScorer keeps them),
+// and the locus-aware weights of the dummy taxa's species there, as GdlScorer computes them. An anchor without such a
+// class adds nothing to any score or gain, here or in any later subproblem (a child's units are unions of its
+// parent's), so a child subproblem takes its parent's kept anchors as candidates (nullptr: all anchors).
 struct GdlActivation {
-    std::vector<int> anchors;                   // active anchors (GdlData indices), in candidate order
-    std::vector<int> units;                     // per active anchor: distinct units present
-    std::vector<int> woff{0};                   // per active anchor: (nesting node, weight of its direct species) at w[woff[a] ..]
+    std::vector<int> anchors;                   // kept anchors (GdlData indices), in candidate order
+    std::vector<int> units;                     // per kept anchor: distinct units present
+    std::vector<int> woff{0};                   // per kept anchor: (nesting node, weight of its direct species) at w[woff[a] ..]
     std::vector<std::pair<int, double>> w;
     std::vector<int> nest_of;                   // species -> nesting node (-1: a real taxon)
     std::vector<int> nest_top;                  // nesting node -> top-level dummy
@@ -84,12 +86,13 @@ struct GdlActivation {
 GdlActivation gdl_activate(const GdlData& d, const Subproblem& sp, const DummyPool& pool, const std::vector<int>* candidates,
                            ThreadPool* tp);
 
-// Per subproblem, each tree's passes are contracted: a subtree whose leaves all belong to one unit (copies of one real
-// taxon, or species of one dummy) has no pairs that count (its pairs are all excluded as same-species or same-dummy
-// pairs), so it enters a pass as a single leaf with its weighted single sum; an anchor whose children are both such
-// subtrees has no class with four distinct units and is skipped. Only the speciation clusters of the remaining anchors
-// get passes (activity is the same for all anchors of a cluster, and an active cluster's ancestors are active), and the
-// parent-side recursion runs only along the paths from the root to those anchors.
+// Per subproblem, only the kept anchors (GdlActivation) are scored, and each tree's passes are contracted: a subtree
+// whose leaves all belong to one unit (copies of one real taxon, or species of one dummy) has no pairs that count (its
+// pairs are all excluded as same-species or same-dummy pairs), so it enters a pass as a single leaf with its weighted
+// single sum. Only the speciation clusters of the kept anchors' nodes and of the speciation nodes above them get
+// passes, and the parent-side recursion runs only along the paths from the root to those nodes. The anchors of a
+// cluster all see the same species, so they have the same locus-aware weights, and a cluster's pass takes them from
+// one of its kept anchors; a cluster above them without one needs its pass only for real single sums.
 class WGdlScorer final : public IScorer {
 public:
     struct NPair { int j, k; double N, NQ; };   // pair sums between the leaves of dummies j < k in a part
@@ -160,8 +163,8 @@ private:
     std::vector<int> nest_of_;                  // species -> nesting node (-1: real)
     std::vector<int> nest_top_;                 // nesting node -> top-level dummy
     int NN_ = 0;                                // nesting nodes
-    std::vector<int> an_;                       // active anchors (candidates of child subproblems)
-    std::vector<int> aslot_;                    // GdlData anchor -> index into an_ (-1: inactive)
+    std::vector<int> an_;                       // kept anchors (candidates of child subproblems)
+    std::vector<int> aslot_;                    // GdlData anchor -> index into an_ (-1: not kept)
     std::vector<int> woff_;
     std::vector<std::pair<int, double>> w_;
     std::vector<int> trees_;                    // trees with a scored anchor
