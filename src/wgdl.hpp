@@ -110,6 +110,7 @@ public:
 
     void setup(const Subproblem& sp, const DummyPool& pool) override;
     void setup_child(const Subproblem& child, const IScorer& parent, int side) override;
+    std::unique_ptr<IScorer> child_stub() const override;   // the active anchors and the dummy pool
     void set_partition(const std::vector<int8_t>& part_r, const std::vector<int8_t>& part_d) override;
     double score() override;
     double gains(std::vector<double>& real_gain, std::vector<double>& dummy_gain) override;

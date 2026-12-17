@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -135,6 +136,10 @@ public:
     virtual void setup(const Subproblem& sp, const DummyPool& pool) = 0;
     // from the parent's forest: `child` is side `side` of the parent's final bipartition plus the new dummy
     virtual void setup_child(const Subproblem& child, const IScorer& parent, int side) = 0;
+    // A small scorer holding only what setup_child reads from this one, or null if setup_child needs all of it.
+    // With a stub the search frees this scorer before setting up the children and sets up each child only when it
+    // runs, so prepared children no longer wait in memory while their siblings' subtrees are solved.
+    virtual std::unique_ptr<IScorer> child_stub() const { return nullptr; }
     virtual void set_partition(const std::vector<int8_t>& part_r, const std::vector<int8_t>& part_d) = 0;
     virtual double score() = 0;
     // real_gain[i] (dummy_gain[j]) = score change if real taxon i (dummy j) moves to the other side

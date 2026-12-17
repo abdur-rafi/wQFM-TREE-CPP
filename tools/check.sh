@@ -13,7 +13,8 @@
 #  7. consensus:     built-in greedy consensus equals PAUP's on the repo's 11-taxon example
 # GDL mode (wQFM-GDL-T; needs the wQFM-GDL repository, WQFM_GDL_DIR, default ../../wQFM-GDL):
 #  8. gdl_brute_check: GDL scorer (score, gains, swaps, batches; = Scorer on complete single-copy trees) vs explicit
-#                      enumeration of speciation-driven quartet classes with locus-aware weights
+#                      enumeration of speciation-driven quartet classes with locus-aware weights; threaded level-parallel
+#                      DAG passes bitwise equal to the serial ones
 #  9. gdl_prep_check:  polytomy resolution, DISCO rooting and decomposition equal DendroPy + disco.py on S25
 #                      (skipped unless $GDL_PYTHON, default python3, can import dendropy and treeswift)
 # 10. Java parity:     every subproblem's score and gains, and the final tree, equal the Java wQFM-GDL with the

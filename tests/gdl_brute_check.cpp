@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <cstdio>
 #include <iostream>
@@ -368,6 +369,9 @@ int main(int argc, char** argv) {
         std::vector<int> side(R + D);
         for (int& x : side) x = uni(0, 1);
         std::vector<int8_t> pr(side.begin(), side.begin() + R), pd(side.begin() + R, side.end());
+        GdlScorer::level_threads = 2;                             // (tp has 3 threads)
+        GdlScorer::level_min = trial % 4 == 3 ? 0 : 1 << 16;    // half the threaded trials: the DAG loops by levels,
+        GdlScorer::level_block = trial % 8 == 3 ? 1 : 1024;     //   half of those in blocks of one component
         GdlScorer sc(data);
         if (trial % 2) sc.set_pool(&tp);
         sc.setup(u.sp, pool);
@@ -380,6 +384,18 @@ int main(int argc, char** argv) {
             if (fails < 15) std::printf("trial %d (n=%d, k=%d, R=%d, D=%d): %s: got %.12g, want %.12g\n", trial, n, k, R, D, what.c_str(), got, want);
             ++fails;
         };
+        if (trial % 2) {                          // the DAG loops by levels give the serial loops' sums to the bit
+            const int keep = GdlScorer::level_min;
+            GdlScorer::level_min = keep == 0 ? 1 << 16 : 0;
+            std::vector<double> gr2, gd2;
+            const double s2 = sc.gains(gr2, gd2);
+            GdlScorer::level_min = keep;
+            ++checks;
+            const bool same = std::memcmp(&s1, &s2, sizeof s1) == 0 && gr.size() == gr2.size() && gd.size() == gd2.size() &&
+                              std::memcmp(gr.data(), gr2.data(), gr.size() * sizeof(double)) == 0 &&
+                              std::memcmp(gd.data(), gd2.data(), gd.size() * sizeof(double)) == 0;
+            if (!same) fail("levels vs serial loops: not the same bits", s2, s1);
+        }
         // scores along a random sequence of real and dummy moves (score_moves) from all units on side 0, at kappa 1
         // and 0.5; afterwards the scorer holds the last bipartition
         auto check_moves = [&](GdlScorer& g, const Units& gu, const std::string& who) {

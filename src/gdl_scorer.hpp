@@ -5,7 +5,9 @@
 // normalization. Scores and gains equal the Java NumSatSQBin2 / BookKeepingPerLevelDC values (with the
 // tripartition key fixed, see GdlData) and a brute-force SQ enumeration (tests/gdl_brute_check.cpp).
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "gdl_prep.hpp"
@@ -72,6 +74,7 @@ public:
 
     void setup(const Subproblem& sp, const DummyPool& pool) override;
     void setup_child(const Subproblem& child, const IScorer& parent, int side) override;
+    std::unique_ptr<IScorer> child_stub() const override;   // the active anchors and the dummy pool
     void set_partition(const std::vector<int8_t>& part_r, const std::vector<int8_t>& part_d) override;
     double score() override;
     double gains(std::vector<double>& real_gain, std::vector<double>& dummy_gain) override;
@@ -104,6 +107,13 @@ public:
     void score_moves(const MoveSeq& seq, std::vector<double>& out) override;
 
     int active_anchors() const { return static_cast<int>(an_.size()); }
+    // Sweeps with at least level_threads threads, of subproblems with at least level_min local components, run the
+    // DAG loops level by level in parallel. The sums are the same to the last bit, so this changes no result. Below
+    // level_min the serial loops take well under a millisecond; with fewer threads the level loops (each component
+    // waits for the ones it reads) cost more than they save. Tests set both low.
+    static inline int level_min = 1 << 16;
+    static inline int level_threads = 8;
+    static inline int level_block = 64;          // components per block of those loops (tests: 1)
     // active anchors that differ in what the score sees (local parts and dummy weights); for measurements
     int distinct_anchors() const;
 
@@ -131,6 +141,21 @@ private:
     std::vector<int> lp_;                        // 3 per active anchor: local c0, c1, k (-1: no real units there)
     std::vector<int> rleaf_;                     // local index of each real unit (-1: below no active anchor)
     int L_ = 0;
+    // For threaded sweeps of large subproblems (built on the first one): the local components by height (children
+    // first) and by depth (parents first), each component's parents (decreasing), and per anchor part (a * 3 + q)
+    // its slot among its component's parts (roff_[c] .. roff_[c+1], increasing a * 3 + q). The anchors write their
+    // deltas to the slots (dslot_), then the real counts are summed and the deltas pushed level by level in
+    // parallel, each component reading its slots in order and then its parents: the additions of the serial loops,
+    // in their order, so the sums are the same to the last bit. A component waits only for the components it reads
+    // (ready_: the number of the pass that finished it).
+    bool levels_ = false;
+    std::unique_ptr<std::atomic<unsigned>[]> ready_;
+    unsigned pass_ = 0;
+    std::vector<int> hoff_, hcomp_, doff_, dcomp_, poff_, pcomp_, roff_, rslot_;
+    std::vector<double> dslot_;                  // 2 per anchor part: its real move deltas per side
+    void build_levels();
+    [[gnu::noinline]] void counts_by_levels();   // real counts, bottom up
+    [[gnu::noinline]] void push_by_levels();     // gain deltas, top down
     // per sweep
     std::vector<int> rc_;                        // 2 per local component: real units on each side
     std::vector<double> acc_;                    // 2 per local component: pushed real-taxon gain deltas

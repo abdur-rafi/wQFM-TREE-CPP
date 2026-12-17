@@ -506,6 +506,14 @@ void WGdlScorer::set_dummy_gamma(double gamma) {
 
 void WGdlScorer::setup(const Subproblem& sp, const DummyPool& pool) { setup_from(sp, pool, nullptr); }
 
+std::unique_ptr<IScorer> WGdlScorer::child_stub() const {   // what setup_child reads
+    auto s = std::make_unique<WGdlScorer>(d_, g_);
+    s->pool_ = pool_;
+    s->tp_ = tp_;
+    s->an_ = an_;
+    return s;
+}
+
 void WGdlScorer::setup_child(const Subproblem& child, const IScorer& parent, int) {
     const auto* p = dynamic_cast<const WGdlScorer*>(&parent);
     if (!p || !p->pool_) throw std::logic_error("WGdlScorer::setup_child: parent is not a set-up WGdlScorer");

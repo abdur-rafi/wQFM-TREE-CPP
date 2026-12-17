@@ -79,6 +79,34 @@ Pruning the tripartitions that cannot score, before and after. Same trees, FM pa
 
 Merging tripartitions that the score cannot tell apart would gain little. In the first 60 SIM200 subproblems only 9% of them are mergeable, even after identifying components by their real units, because the locus-aware dummy weights differ.
 
+### Memory and threads
+
+**Child subproblems are set up when they are solved.** A subproblem used to set up both children's scorers, including their starting bipartitions, before freeing its own scorer. The second child's scorer then waited in memory while the first child's whole subtree was solved, at every level of the recursion. Now the GDL scorers give the search a stub that holds only what `setup_child` reads: the kept tripartitions, the dummy pool and the thread pool. The search frees the parent's scorer first, then sets up each child just before solving it. The work and the trees are the same.
+
+- This matters most for the weighted scorer, whose state per subproblem is large. On the SIM500 replicate with hybrid weights and 8 threads (pc777), peak memory fell from 6.1 to 3.2 GB.
+- With the weighted pruning as well, alternating runs went from 7:41 and 7:45 at 5.9 GB to 6:40 and 6:38 at 2.6 GB.
+- Unweighted peaks are set by the top subproblem, so they change little: by −3% to +7% in the runs below.
+
+**The DAG loops of large threaded sweeps run level by level.** Each sweep counts the real units of every local component bottom up. With gains, it also pushes the tripartitions' deltas top down.
+
+- **Before.** Both loops were serial. On 1,000 species with 16 threads (pc777), they took 79 s of the top subproblem's 99 s of sweeps.
+- **Now.** With at least 8 threads and 65,536 local components, both run as one parallel loop over blocks of 64 components in level order. The thresholds are `level_threads`, `level_min` and `level_block` in `gdl_scorer.hpp`. Each component waits only for the components it reads.
+- **Same sums.** The tripartitions write their deltas into slots ordered by component. Each component adds its slots, then its parents' totals, in the order the serial loops used. So every sum is the same to the last bit, and `gdl_brute_check` compares the two paths bitwise.
+- **Fewer threads.** Below 8 threads the level loops cost more than they save: on 500 species, +70% with 2 threads and +16% with 4. So they are off there.
+- **One thread.** The serial loops compile as before: the level loops are out of line, and the tripartition loop has a separate instance for each path. A first version shared the code and slowed one-thread runs by 5%.
+
+The table compares 3fbfb20 with the current code in alternating runs. Every run gave the same tree. The inputs are true gene-family trees: 1,000 families, 3 extra copies, loss/dup 1, ILS 25%. The machines are pc777 and pc778 (2 × 8-core Xeon E5-2630 v3), with one hardware thread per core.
+
+| species | threads | 3fbfb20 | now |
+|---|---|---|---|
+| 500 | 1 | 2:50, 2:48, 2:49 | 2:51, 2:50, 2:50 |
+| 500 | 2 | 2:29 | 2:27 |
+| 500 | 4 | 1:54 | 1:52 |
+| 1,000 | 8 | 5:32, 5:23 | 5:21, 5:21 |
+| 1,000 | 16 | 4:25 | 3:45 |
+| 2,000 | 4 | 28:09 | 28:02 |
+| 2,000 | 16 | 18:57 | 15:42 |
+
 ## Anchor-branch support weighting (removed)
 
 Commit 8cfecc6 added an experimental weighting (GDL mode, support only; later `--gdl-anchor-weights`). It has been removed: the class-mean weighting of the next section ties it with support weighting and beats it with hybrid weighting. Its results are kept here for comparison. It weighted each SQ class by the supports of the branches from its anchor (a speciation node u) to the children on its quartet's internal path:

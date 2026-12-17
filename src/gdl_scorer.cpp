@@ -1,6 +1,9 @@
 #include "gdl_scorer.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
+#include <type_traits>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -300,6 +303,14 @@ void GdlScorer::setup_child(const Subproblem& child, const IScorer& parent, int)
 
 void GdlScorer::setup(const Subproblem& sp, const DummyPool& pool) { setup_from(sp, pool, nullptr); }
 
+std::unique_ptr<IScorer> GdlScorer::child_stub() const {   // what setup_child reads
+    auto s = std::make_unique<GdlScorer>(d_);
+    s->pool_ = pool_;
+    s->tp_ = tp_;
+    s->an_ = an_;
+    return s;
+}
+
 namespace {
 
 // per-thread scratch indexed by component id, reset lazily by a generation stamp
@@ -578,6 +589,7 @@ void GdlScorer::setup_from(const Subproblem& sp, const DummyPool& pool, const st
         }
     std::sort(lcomp.begin(), lcomp.end());       // comps is sorted by id, so this is increasing id order
     L_ = static_cast<int>(lcomp.size());
+    levels_ = false;
     for (int i = 0; i < L_; ++i) lof[lcomp[i]] = i;
     lcoff_.assign(1, 0);
     lch_.clear();
@@ -650,28 +662,159 @@ void GdlScorer::scores(const ScoreBatch& batch, std::vector<double>& out) {
     }
 }
 
-double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<double>* gd) {
-    const int Dm = dummies(), A = static_cast<int>(an_.size());
-    // real units per local component and side, bottom up (children first)
-    rc_.assign(static_cast<size_t>(L_) * 2, 0);
+namespace {
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+// fn(items[i]) for every item, in parallel blocks claimed in increasing order. The items are in level order and
+// fn waits (await) for the earlier items it reads: those are in blocks already claimed, by this thread or by
+// threads that are running them (they never wait for later items), so every wait ends.
+template <class F>
+void blocks_for(ThreadPool* tp, const std::vector<int>& items, int block, F&& fn) {
+    const int n = static_cast<int>(items.size()), B = (n + block - 1) / block;
+    auto run = [&](int b, int) {
+        for (int i = b * block, hi = std::min(n, i + block); i < hi; ++i) fn(items[i]);
+    };
+    if (B > 1) tp->parallel_for(B, run);
+    else for (int b = 0; b < B; ++b) run(b, 0);
+}
+
+inline void await(const std::atomic<unsigned>& x, unsigned pass) {
+    for (int spins = 0; x.load(std::memory_order_acquire) != pass; ++spins)
+        if (spins < 256) cpu_relax();
+        else std::this_thread::yield();
+}
+
+// stable counting sort of 0..L-1 by key: off (keys + 1 entries) and the items, increasing within a key
+void group_by(const std::vector<int>& key, int keys, std::vector<int>& off, std::vector<int>& items) {
+    off.assign(static_cast<size_t>(keys) + 1, 0);
+    for (int k : key) ++off[k + 1];
+    for (int k = 0; k < keys; ++k) off[k + 1] += off[k];
+    items.resize(key.size());
+    std::vector<int> pos(off.begin(), off.end() - 1);
+    for (int c = 0; c < static_cast<int>(key.size()); ++c) items[pos[key[c]]++] = c;
+}
+}  // namespace
+
+void GdlScorer::build_levels() {
+    std::vector<int> h(L_, 0), d(L_, 0);
+    int H = 0, Dp = 0;
+    for (int c = 0; c < L_; ++c) {               // children have smaller indices
+        for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) h[c] = std::max(h[c], h[lch_[e]] + 1);
+        H = std::max(H, h[c]);
+    }
+    for (int c = L_ - 1; c >= 0; --c)
+        for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) {
+            d[lch_[e]] = std::max(d[lch_[e]], d[c] + 1);
+            Dp = std::max(Dp, d[lch_[e]]);
+        }
+    group_by(h, H + 1, hoff_, hcomp_);
+    group_by(d, Dp + 1, doff_, dcomp_);
+    poff_.assign(static_cast<size_t>(L_) + 1, 0);   // parents, decreasing: the order the serial push reaches a child
+    for (int e : lch_) ++poff_[e + 1];
+    for (int c = 0; c < L_; ++c) poff_[c + 1] += poff_[c];
+    pcomp_.resize(lch_.size());
+    std::vector<int> pos(poff_.begin(), poff_.end() - 1);
+    for (int c = L_ - 1; c >= 0; --c)
+        for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) pcomp_[pos[lch_[e]]++] = c;
+    roff_.assign(static_cast<size_t>(L_) + 1, 0);   // anchor parts, increasing: the order of the serial scatter
+    for (int x : lp_) if (x >= 0) ++roff_[x + 1];
+    for (int c = 0; c < L_; ++c) roff_[c + 1] += roff_[c];
+    ready_.reset(new std::atomic<unsigned>[L_]);
+    for (int x = 0; x < L_; ++x) ready_[x].store(0, std::memory_order_relaxed);
+    pass_ = 0;
+    rslot_.assign(lp_.size(), -1);
+    pos.assign(roff_.begin(), roff_.end() - 1);
+    for (int r = 0; r < static_cast<int>(lp_.size()); ++r) if (lp_[r] >= 0) rslot_[r] = pos[lp_[r]]++;
+    levels_ = true;
+}
+
+// The two DAG loops of a threaded sweep by levels (see build_levels); out of line, so that sweep keeps the code
+// of the serial loops as it was.
+void GdlScorer::counts_by_levels() {
+    rc_.resize(static_cast<size_t>(L_) * 2);
+    for (int i = hoff_[0]; i < hoff_[1]; ++i) {    // height 0: the leaves
+        rc_[static_cast<size_t>(hcomp_[i]) * 2] = 0;
+        rc_[static_cast<size_t>(hcomp_[i]) * 2 + 1] = 0;
+    }
     for (size_t i = 0; i < reals_.size(); ++i)
         if (rleaf_[i] >= 0) rc_[static_cast<size_t>(rleaf_[i]) * 2 + pr_[i]] = 1;
-    for (int c = 0; c < L_; ++c) {
-        if (lcoff_[c] == lcoff_[c + 1]) continue;
-        int x0 = 0, x1 = 0;
-        for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) {
-            x0 += rc_[static_cast<size_t>(lch_[e]) * 2];
-            x1 += rc_[static_cast<size_t>(lch_[e]) * 2 + 1];
+    const unsigned pass = ++pass_;
+    blocks_for(tp_, hcomp_, level_block, [&](int c) {   // by height: children first
+        if (lcoff_[c] < lcoff_[c + 1]) {               // (a leaf keeps the counts above)
+            int x0 = 0, x1 = 0;
+            for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) {
+                await(ready_[lch_[e]], pass);
+                x0 += rc_[static_cast<size_t>(lch_[e]) * 2];
+                x1 += rc_[static_cast<size_t>(lch_[e]) * 2 + 1];
+            }
+            rc_[static_cast<size_t>(c) * 2] = x0;
+            rc_[static_cast<size_t>(c) * 2 + 1] = x1;
         }
-        rc_[static_cast<size_t>(c) * 2] = x0;
-        rc_[static_cast<size_t>(c) * 2 + 1] = x1;
+        ready_[c].store(pass, std::memory_order_release);
+    });
+}
+
+void GdlScorer::push_by_levels() {
+    // each component gathers its anchors' deltas in increasing anchor order, then (parents before children)
+    // its parents' totals in decreasing parent order: the additions of the serial loops below, in their order
+    acc_.resize(static_cast<size_t>(L_) * 2);
+    const unsigned pass = ++pass_;
+    blocks_for(tp_, dcomp_, level_block, [&](int c) {   // by depth: parents first
+        double x0 = 0, x1 = 0;
+        for (int i = roff_[c]; i < roff_[c + 1]; ++i) {
+            x0 += dslot_[static_cast<size_t>(i) * 2];
+            x1 += dslot_[static_cast<size_t>(i) * 2 + 1];
+        }
+        for (int i = poff_[c]; i < poff_[c + 1]; ++i) {
+            await(ready_[pcomp_[i]], pass);
+            const double y0 = acc_[static_cast<size_t>(pcomp_[i]) * 2], y1 = acc_[static_cast<size_t>(pcomp_[i]) * 2 + 1];
+            if (y0 == 0 && y1 == 0) continue;
+            x0 += y0;
+            x1 += y1;
+        }
+        acc_[static_cast<size_t>(c) * 2] = x0;
+        acc_[static_cast<size_t>(c) * 2 + 1] = x1;
+        ready_[c].store(pass, std::memory_order_release);
+    });
+}
+
+double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<double>* gd) {
+    const int Dm = dummies(), A = static_cast<int>(an_.size());
+    const bool lev = tp_ && tp_->threads() >= std::max(2, level_threads) && L_ >= level_min;   // DAG loops by levels
+    if (lev && !levels_) build_levels();
+    // real units per local component and side, bottom up (children first)
+    if (lev) {
+        counts_by_levels();
+    } else {
+        rc_.assign(static_cast<size_t>(L_) * 2, 0);
+        for (size_t i = 0; i < reals_.size(); ++i)
+            if (rleaf_[i] >= 0) rc_[static_cast<size_t>(rleaf_[i]) * 2 + pr_[i]] = 1;
+        for (int c = 0; c < L_; ++c) {
+            if (lcoff_[c] == lcoff_[c + 1]) continue;
+            int x0 = 0, x1 = 0;
+            for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) {
+                x0 += rc_[static_cast<size_t>(lch_[e]) * 2];
+                x1 += rc_[static_cast<size_t>(lch_[e]) * 2 + 1];
+            }
+            rc_[static_cast<size_t>(c) * 2] = x0;
+            rc_[static_cast<size_t>(c) * 2 + 1] = x1;
+        }
     }
-    if (want_gains) delta_.assign(static_cast<size_t>(A) * 6, 0.0);
+    if (want_gains && lev) dslot_.resize(static_cast<size_t>(roff_[L_]) * 2);   // each anchor writes its parts'
+    else if (want_gains) delta_.assign(static_cast<size_t>(A) * 6, 0.0);         // (or its six) in the chunks
     const int chunks = std::max(1, std::min(64, A / 1024 + 1));
     std::vector<double> c_score(chunks, 0.0);
     std::vector<double> c_dg(want_gains ? static_cast<size_t>(chunks) * Dm : 0, 0.0);
     const double ks = 2 - kappa_, kv = kappa_;
-    auto work = [&](int c, int) {
+    // LEV is a compile-time copy of lev, so the serial-loop instantiation is the plain loop
+    auto work_t = [&](auto levc, int c) {
+        constexpr bool LEV = decltype(levc)::value;
         const int lo = static_cast<int>(static_cast<long>(A) * c / chunks), hi = static_cast<int>(static_cast<long>(A) * (c + 1) / chunks);
         double acc = 0;
         double* dg = want_gains ? c_dg.data() + static_cast<size_t>(c) * Dm : nullptr;
@@ -703,7 +846,8 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
             const double f = d_.mult[u];
             acc += f * (ks * sat - kv * vio);
             if (!want_gains) continue;
-            double* del = delta_.data() + static_cast<size_t>(a) * 6;
+            double dloc[6] = {0, 0, 0, 0, 0, 0};
+            double* del = LEV ? dloc : delta_.data() + static_cast<size_t>(a) * 6;
             for (int q = 0; q < 3; ++q) {
                 if (lp[q] < 0) continue;
                 for (int p = 0; p < 2; ++p) {
@@ -711,6 +855,14 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
                     double s2, v2;
                     sat_vio(move_real(base, s, q, p), s2, v2);
                     del[q * 2 + p] = f * (ks * (s2 - sat) - kv * (v2 - vio));
+                }
+            }
+            if constexpr (LEV) {
+                for (int q = 0; q < 3; ++q) {
+                    if (lp[q] < 0) continue;
+                    const size_t at = static_cast<size_t>(rslot_[static_cast<size_t>(a) * 3 + q]) * 2;
+                    dslot_[at] = dloc[q * 2];
+                    dslot_[at + 1] = dloc[q * 2 + 1];
                 }
             }
             for (int e = woff_[a]; e < woff_[a + 1]; ++e) {
@@ -722,6 +874,10 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
         }
         c_score[c] = acc;
     };
+    auto work = [&](int c, int) {
+        if (lev) work_t(std::true_type{}, c);
+        else work_t(std::false_type{}, c);
+    };
     if (tp_ && chunks > 1) tp_->parallel_for(chunks, work);
     else for (int c = 0; c < chunks; ++c) work(c, 0);
     double total = 0;
@@ -730,22 +886,26 @@ double GdlScorer::sweep(bool want_gains, std::vector<double>* gr, std::vector<do
 
     // real-taxon gains: each part's delta applies to every real taxon in it, so push the deltas down the local
     // DAG to the single species (one path from a component to each of its species)
-    acc_.assign(static_cast<size_t>(L_) * 2, 0.0);
-    for (int a = 0; a < A; ++a) {
-        const int* lp = lp_.data() + static_cast<size_t>(a) * 3;
-        const double* del = delta_.data() + static_cast<size_t>(a) * 6;
-        for (int q = 0; q < 3; ++q) {
-            if (lp[q] < 0) continue;
-            acc_[static_cast<size_t>(lp[q]) * 2] += del[q * 2];
-            acc_[static_cast<size_t>(lp[q]) * 2 + 1] += del[q * 2 + 1];
+    if (lev) {
+        push_by_levels();
+    } else {
+        acc_.assign(static_cast<size_t>(L_) * 2, 0.0);
+        for (int a = 0; a < A; ++a) {
+            const int* lp = lp_.data() + static_cast<size_t>(a) * 3;
+            const double* del = delta_.data() + static_cast<size_t>(a) * 6;
+            for (int q = 0; q < 3; ++q) {
+                if (lp[q] < 0) continue;
+                acc_[static_cast<size_t>(lp[q]) * 2] += del[q * 2];
+                acc_[static_cast<size_t>(lp[q]) * 2 + 1] += del[q * 2 + 1];
+            }
         }
-    }
-    for (int c = L_ - 1; c >= 0; --c) {
-        const double x0 = acc_[static_cast<size_t>(c) * 2], x1 = acc_[static_cast<size_t>(c) * 2 + 1];
-        if (x0 == 0 && x1 == 0) continue;
-        for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) {
-            acc_[static_cast<size_t>(lch_[e]) * 2] += x0;
-            acc_[static_cast<size_t>(lch_[e]) * 2 + 1] += x1;
+        for (int c = L_ - 1; c >= 0; --c) {
+            const double x0 = acc_[static_cast<size_t>(c) * 2], x1 = acc_[static_cast<size_t>(c) * 2 + 1];
+            if (x0 == 0 && x1 == 0) continue;
+            for (int e = lcoff_[c]; e < lcoff_[c + 1]; ++e) {
+                acc_[static_cast<size_t>(lch_[e]) * 2] += x0;
+                acc_[static_cast<size_t>(lch_[e]) * 2 + 1] += x1;
+            }
         }
     }
     gr->assign(reals_.size(), 0.0);

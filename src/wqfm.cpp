@@ -373,22 +373,31 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
     Subproblem child[2];
     std::unique_ptr<IScorer> child_sc[2];
     int fresh[2];
+    // With a stub (GDL modes) this scorer is freed first and each child is set up only when it runs; otherwise
+    // both children are set up from this scorer before it is freed, and a set-up child waits in memory while its
+    // sibling's subtree is solved.
+    const std::unique_ptr<IScorer> stub = sc->child_stub();
     for (int s = 0; s < 2; ++s) {
         fresh[s] = pool_.add(rts[1 - s], dts[1 - s]);
         child[s].reals = rts[s];
         child[s].dummies = dts[s];
         child[s].dummies.push_back(fresh[s]);
-        if (child[s].size() > 3) child_sc[s] = prepare(child[s], sc.get(), s);
+        if (!stub && child[s].size() > 3) child_sc[s] = prepare(child[s], sc.get(), s);
     }
     release(std::move(sc));                      // done with this subproblem's scorer
+    auto solve = [this, &child, &child_sc, &stub](int s) {
+        if (child[s].size() <= 3) return star(child[s]);
+        if (!child_sc[s]) child_sc[s] = prepare(child[s], stub.get(), s);
+        return recurse(child[s], std::move(child_sc[s]));
+    };
 
     // fork-join: child 1 as a task (picked up by an idle thread), child 0 here
     SpeciesTree t[2];
     std::shared_ptr<ThreadPool::Task> task;
     if (tasks_ && child[0].size() > 3 && child[1].size() > 3)
-        task = threads_->submit([this, &child, &child_sc, &t] { t[1] = recurse(child[1], std::move(child_sc[1])); });
+        task = threads_->submit([&solve, &t] { t[1] = solve(1); });
     try {
-        t[0] = child[0].size() > 3 ? recurse(child[0], std::move(child_sc[0])) : star(child[0]);
+        t[0] = solve(0);
     } catch (...) {
         if (task) {                              // the task refers to this frame: let it finish first
             try { threads_->wait(task); } catch (...) {}
@@ -396,7 +405,7 @@ SpeciesTree Search::recurse(Subproblem& sp, std::unique_ptr<IScorer> sc) {
         throw;
     }
     if (task) threads_->wait(task);
-    else t[1] = child[1].size() > 3 ? recurse(child[1], std::move(child_sc[1])) : star(child[1]);
+    else t[1] = solve(1);
     return join(t[0], fresh[0], t[1], fresh[1]);
 }
 
